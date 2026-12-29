@@ -88,6 +88,9 @@ impl TestApp {
         let media_secret = get_or_create_media_secret(&pool)
             .await
             .expect("Failed to get media secret");
+        let crypto = rustydrive::services::crypto::StorageCrypto::initialize(&pool, &config)
+            .await
+            .expect("Failed to initialize storage crypto");
 
         let canonical_root = Arc::new(
             std::path::PathBuf::from(&config.root)
@@ -155,6 +158,7 @@ impl TestApp {
         let state = AppState {
             db: pool,
             config,
+            crypto,
             setup_guard,
             jwt_secret: jwt_secret.into(),
             media_secret: Arc::new(std::sync::RwLock::new(Arc::from(

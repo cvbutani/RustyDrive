@@ -166,9 +166,21 @@ struct CliArgs {
     /// Database snapshots to keep (0 = all)
     #[arg(long, env = "RUSTYDRIVE_BACKUP_KEEP")]
     backup_keep: Option<u32>,
+
+    /// Encrypt newly written files at rest (RFENC1)
+    #[arg(long, env = "RUSTYDRIVE_ENCRYPTION_ENABLED")]
+    encryption_enabled: Option<bool>,
+
+    /// Master encryption key (64-char hex or 44-char base64, 32 bytes)
+    #[arg(long, env = "RUSTYDRIVE_ENCRYPTION_KEY")]
+    encryption_key: Option<String>,
+
+    /// Path to a file containing the master encryption key
+    #[arg(long, env = "RUSTYDRIVE_ENCRYPTION_KEY_FILE")]
+    encryption_key_file: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -298,6 +310,67 @@ pub struct AppConfig {
     /// Database snapshots to keep (0 = all).
     #[serde(default = "default_backup_keep")]
     pub backup_keep: u32,
+
+    /// Encrypt newly written files at rest with the `RFENC1` format.
+    #[serde(default)]
+    pub encryption_enabled: bool,
+
+    /// Master encryption key (KEK): 64-char hex or 44-char base64 (32 bytes).
+    #[serde(default)]
+    pub encryption_key: Option<String>,
+
+    /// Path to a file holding the master encryption key.
+    #[serde(default)]
+    pub encryption_key_file: Option<String>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("root", &self.root)
+            .field("data_dir", &self.data_dir)
+            .field("log_level", &self.log_level)
+            .field("log_format", &self.log_format)
+            .field("jwt_expiry_hours", &self.jwt_expiry_hours)
+            .field("session_max_age_hours", &self.session_max_age_hours)
+            .field("min_password_length", &self.min_password_length)
+            .field("setup_timeout_minutes", &self.setup_timeout_minutes)
+            .field("cors_origins", &self.cors_origins)
+            .field("max_upload_bytes", &self.max_upload_bytes)
+            .field("max_file_bytes", &self.max_file_bytes)
+            .field("max_password_length", &self.max_password_length)
+            .field("max_listing_items", &self.max_listing_items)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("cache_dir", &self.cache_dir)
+            .field("tus_expiry_hours", &self.tus_expiry_hours)
+            .field("secure_cookie", &self.secure_cookie)
+            .field("blocked_upload_extensions", &self.blocked_upload_extensions)
+            .field("api_rate_limit", &self.api_rate_limit)
+            .field("api_token_expiry_days", &self.api_token_expiry_days)
+            .field("changes_retention_days", &self.changes_retention_days)
+            .field("trash_retention_days", &self.trash_retention_days)
+            .field("activity_retention_days", &self.activity_retention_days)
+            .field("max_versions_per_file", &self.max_versions_per_file)
+            .field("version_retention_days", &self.version_retention_days)
+            .field("dav_enabled", &self.dav_enabled)
+            .field("dav_allow_insecure", &self.dav_allow_insecure)
+            .field("ocr_enabled", &self.ocr_enabled)
+            .field("ocr_languages", &self.ocr_languages)
+            .field("ocr_max_file_bytes", &self.ocr_max_file_bytes)
+            .field("ocr_max_pages", &self.ocr_max_pages)
+            .field("ocr_timeout_secs", &self.ocr_timeout_secs)
+            .field("backup_interval_hours", &self.backup_interval_hours)
+            .field("backup_keep", &self.backup_keep)
+            .field("encryption_enabled", &self.encryption_enabled)
+            .field(
+                "encryption_key",
+                &self.encryption_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("encryption_key_file", &self.encryption_key_file)
+            .finish()
+    }
 }
 
 // ── Default value constants (single source of truth) ──────────────────────────
@@ -464,6 +537,9 @@ impl Default for AppConfig {
             ocr_timeout_secs: DEFAULT_OCR_TIMEOUT_SECS,
             backup_interval_hours: DEFAULT_BACKUP_INTERVAL_HOURS,
             backup_keep: DEFAULT_BACKUP_KEEP,
+            encryption_enabled: false,
+            encryption_key: None,
+            encryption_key_file: None,
         }
     }
 }
@@ -569,6 +645,9 @@ impl AppConfig {
             ocr_timeout_secs,
             backup_interval_hours,
             backup_keep,
+            encryption_enabled,
+            encryption_key,
+            encryption_key_file,
         );
 
         let mut config: Self = figment.extract()?;
@@ -578,7 +657,26 @@ impl AppConfig {
                 .to_string_lossy()
                 .into_owned();
         }
+        config.validate_encryption()?;
         Ok(config)
+    }
+
+    /// Rejects conflicting or incomplete encryption configuration and
+    /// malformed inline keys.
+    pub fn validate_encryption(&self) -> anyhow::Result<()> {
+        if self.encryption_key.is_some() && self.encryption_key_file.is_some() {
+            anyhow::bail!("encryption_key and encryption_key_file cannot both be set");
+        }
+        if self.encryption_enabled
+            && self.encryption_key.is_none()
+            && self.encryption_key_file.is_none()
+        {
+            anyhow::bail!("encryption_enabled requires encryption_key or encryption_key_file");
+        }
+        if let Some(key) = &self.encryption_key {
+            crate::services::crypto::MasterKey::parse(key).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
     }
 
     pub fn db_path(&self) -> std::path::PathBuf {
@@ -618,12 +716,28 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    fn load(args: &[&str], toml: &str) -> AppConfig {
+    /// Serializes tests that touch process environment variables.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn parse_raw(args: &[&str], toml: &str) -> anyhow::Result<AppConfig> {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
         std::fs::write(&file, toml).unwrap();
         let cli = CliArgs::parse_from(std::iter::once("rustydrive").chain(args.iter().copied()));
-        AppConfig::load_from(&cli, &file).unwrap()
+        AppConfig::load_from(&cli, &file)
+    }
+
+    fn parse(args: &[&str], toml: &str) -> anyhow::Result<AppConfig> {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        parse_raw(args, toml)
+    }
+
+    fn load(args: &[&str], toml: &str) -> AppConfig {
+        parse(args, toml).unwrap()
+    }
+
+    fn test_key_hex() -> String {
+        "ab".repeat(32)
     }
 
     #[test]
@@ -689,5 +803,62 @@ mod tests {
         assert_eq!(load(&[], "").blocked_upload_extensions, "");
         let config = load(&["--blocked-upload-extensions", ".exe,.sh"], "");
         assert_eq!(config.blocked_upload_extensions, ".exe,.sh");
+    }
+
+    #[test]
+    fn encryption_is_off_by_default() {
+        let config = load(&[], "");
+        assert!(!config.encryption_enabled);
+        assert!(config.encryption_key.is_none());
+        assert!(config.encryption_key_file.is_none());
+    }
+
+    #[test]
+    fn encryption_config_rejects_conflicting_and_missing_keys() {
+        let key = test_key_hex();
+        let toml = format!(
+            "encryption_enabled = true\nencryption_key = \"{key}\"\nencryption_key_file = \"/tmp/k\"\n"
+        );
+        assert!(parse(&[], &toml).is_err());
+
+        let err = parse(&[], "encryption_enabled = true\n").unwrap_err();
+        assert!(err.to_string().contains("encryption_key"), "{err}");
+
+        let toml = "encryption_enabled = true\nencryption_key = \"not-a-key\"\n";
+        assert!(parse(&[], toml).is_err());
+    }
+
+    #[test]
+    fn encryption_key_is_redacted_in_debug() {
+        let key = test_key_hex();
+        let config = parse(
+            &["--encryption-enabled", "true", "--encryption-key", &key],
+            "",
+        )
+        .unwrap();
+        let dbg = format!("{config:?}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(!dbg.contains(&key), "{dbg}");
+    }
+
+    #[test]
+    fn encryption_precedence_cli_over_env_over_toml() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = test_key_hex();
+        std::env::set_var("RUSTYDRIVE_ENCRYPTION_ENABLED", "true");
+        std::env::set_var("RUSTYDRIVE_ENCRYPTION_KEY", &key);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let from_toml = parse_raw(&[], "encryption_enabled = false\n").unwrap();
+            assert!(from_toml.encryption_enabled);
+            assert_eq!(from_toml.encryption_key.as_deref(), Some(key.as_str()));
+
+            let from_cli = parse_raw(&["--encryption-enabled", "false"], "").unwrap();
+            assert!(!from_cli.encryption_enabled);
+        }));
+        std::env::remove_var("RUSTYDRIVE_ENCRYPTION_ENABLED");
+        std::env::remove_var("RUSTYDRIVE_ENCRYPTION_KEY");
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

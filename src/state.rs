@@ -12,6 +12,7 @@ use governor::{Quota, RateLimiter};
 
 use crate::config::AppConfig;
 use crate::services::cache::DirCache;
+use crate::services::crypto::StorageCrypto;
 use crate::services::search_index::SearchIndexer;
 use crate::services::thumbnail::ThumbWorker;
 use crate::services::transcoder::HlsTranscoder;
@@ -72,6 +73,8 @@ pub async fn rate_limiter_maintenance(
 pub struct AppState {
     pub db: Pool,
     pub config: Arc<AppConfig>,
+    /// Optional at-rest encryption context (`RFENC1`).
+    pub crypto: Arc<StorageCrypto>,
     pub setup_guard: Arc<SetupGuard>,
     pub jwt_secret: Arc<[u8]>,
     /// Media URL signing key, rotated whenever credentials are revoked.

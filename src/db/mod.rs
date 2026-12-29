@@ -350,6 +350,32 @@ pub async fn store_secret(pool: &Pool, key: &'static str, secret: Vec<u8>) -> Re
     .await
 }
 
+/// Reads a value from the `settings` table, if present.
+pub async fn get_setting(pool: &Pool, key: &'static str) -> Result<Option<Vec<u8>>, AppError> {
+    interact(pool, move |conn| {
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+    })
+    .await
+}
+
+/// Stores or replaces a value in the `settings` table.
+pub async fn set_setting(pool: &Pool, key: &'static str, value: &[u8]) -> Result<(), AppError> {
+    let value = value.to_vec();
+    interact(pool, move |conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![key, &value],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
 /// Reads or initializes the absolute first-run setup deadline (unix seconds).
 /// Persisting it means a restart cannot reopen an expired setup window.
 pub async fn get_or_create_setup_deadline(

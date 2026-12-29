@@ -416,6 +416,9 @@ async fn spawn_with_max_file_bytes(max_file_bytes: u64) -> TestApp {
     let media_secret = rustydrive::db::get_or_create_media_secret(&pool)
         .await
         .unwrap();
+    let crypto = rustydrive::services::crypto::StorageCrypto::initialize(&pool, &config)
+        .await
+        .unwrap();
     let canonical_root = Arc::new(root_dir.path().canonicalize().unwrap());
     let limiter = || new_rate_limiter(std::num::NonZeroU32::new(120).unwrap(), 60);
     let search_indexer = rustydrive::services::search_index::SearchIndexer::new(
@@ -426,6 +429,7 @@ async fn spawn_with_max_file_bytes(max_file_bytes: u64) -> TestApp {
     let state = AppState {
         db: pool.clone(),
         config: Arc::new(config),
+        crypto,
         setup_guard: Arc::new(SetupGuard::from_deadline(deadline)),
         jwt_secret: jwt_secret.into(),
         media_secret: Arc::new(std::sync::RwLock::new(Arc::from(
