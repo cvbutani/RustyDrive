@@ -1944,7 +1944,14 @@
         "operationId": "health_check",
         "responses": {
           "200": {
-            "description": "Server status and database connectivity"
+            "description": "Server status, database connectivity and server version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -5681,6 +5688,25 @@
           "audio",
           "document"
         ]
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "db",
+          "version"
+        ],
+        "properties": {
+          "db": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
       },
       "LoginRequest": {
         "type": "object",
