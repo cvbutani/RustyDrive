@@ -494,7 +494,12 @@ pub(crate) async fn download(
             abs_path: path,
             entry_name: name,
         };
-        crate::api::archive::zip_response(vec![source], &zip_name, permit)?
+        crate::api::archive::zip_response(
+            vec![source],
+            &zip_name,
+            permit,
+            state.crypto.master_key().cloned(),
+        )?
     } else {
         // A limited link gives whole files only, one for each request: parts
         // and previews would get round the limit.

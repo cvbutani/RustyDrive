@@ -195,7 +195,12 @@ pub(crate) async fn stream_zip_response(
         activity::record(&state.db, caller, Action::Download, Some(rel), None).await;
     }
 
-    zip_response(sources, &zip_name, permit)
+    zip_response(
+        sources,
+        &zip_name,
+        permit,
+        state.crypto.master_key().cloned(),
+    )
 }
 
 /// Streams `sources`, already checked, as a ZIP. The permit is held until the
@@ -204,13 +209,14 @@ pub(crate) fn zip_response(
     sources: Vec<ZipSource>,
     zip_name: &str,
     permit: tokio::sync::OwnedSemaphorePermit,
+    master_key: Option<crate::services::crypto::MasterKey>,
 ) -> Result<Response<Body>, AppError> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(ZIP_STREAM_CHANNEL_DEPTH);
 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let writer = ChannelWriter::new(tx.clone());
-        if let Err(err) = archive::write_zip(writer, &sources) {
+        if let Err(err) = archive::write_zip(writer, &sources, master_key.as_ref()) {
             tracing::warn!("ZIP download aborted: {err}");
             // Erroring the body stream truncates the download instead of
             // silently producing a corrupt archive.
@@ -393,13 +399,27 @@ pub(crate) async fn extract(
         .acquire_owned()
         .await
         .map_err(|_| AppError::Internal("Archive service unavailable".into()))?;
+    let archive_key = state.crypto.master_key().cloned();
+    let output_key = if state.crypto.enabled() {
+        archive_key.clone()
+    } else {
+        None
+    };
     let report = {
         let archive_path = archive_path.clone();
         let dest = dest.clone();
         let blocked = state.blocked_extensions.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            archive::extract_archive(format, &archive_path, &dest, &blocked, &limits)
+            archive::extract_archive(
+                format,
+                &archive_path,
+                &dest,
+                &blocked,
+                &limits,
+                archive_key.as_ref(),
+                output_key.as_ref(),
+            )
         })
         .await
         .map_err(|e| AppError::Internal(format!("extract task panicked: {e}")))??

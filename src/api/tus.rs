@@ -14,14 +14,16 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::api::middleware::auth::{require_auth, Principal};
 use crate::error::AppError;
 use crate::services::access::Caller;
 use crate::services::activity::{self, Action};
 use crate::services::change_log::{self, ChangeKind};
+use crate::services::crypto;
 use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
@@ -78,6 +80,98 @@ fn parse_upload_metadata(header_value: &str) -> Vec<(String, String)> {
 
 fn temp_path(cache_dir: &str, upload_id: &str) -> PathBuf {
     PathBuf::from(cache_dir).join("uploads").join(upload_id)
+}
+
+/// Encrypted partial-chunk tail buffer for a resumable upload.
+fn tail_path(cache_dir: &str, upload_id: &str) -> PathBuf {
+    temp_path(cache_dir, &format!("{upload_id}.tail"))
+}
+
+/// Whether a staging file holds an `RFENC1` envelope.
+async fn encrypted_staging(path: &FsPath) -> Result<bool, AppError> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(AppError::Io(e)),
+    };
+    let mut magic = [0u8; 8];
+    match file.read_exact(&mut magic).await {
+        Ok(_) => Ok(magic == crypto::MAGIC),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
+
+/// Atomically writes (or removes, when empty) the encrypted tail buffer.
+fn write_tail_sync(
+    path: &FsPath,
+    dek: &[u8; crypto::DEK_LEN],
+    file_id: &[u8; 16],
+    plain: &[u8],
+) -> Result<(), AppError> {
+    if plain.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::Io(e)),
+        };
+    }
+    let record = crypto::encrypt_tail(dek, file_id, plain)?;
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+    let write = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut file, &record)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AppError::Io(e));
+    }
+    Ok(())
+}
+
+/// Enough state to rewind an encrypted staging file after a DB failure.
+struct EncryptedRollback {
+    staging_len: u64,
+    tail_path: PathBuf,
+    old_tail: Vec<u8>,
+    file_id: [u8; 16],
+    dek: Zeroizing<[u8; crypto::DEK_LEN]>,
+}
+
+impl EncryptedRollback {
+    async fn restore(&self, tmp: &FsPath) {
+        let result: Result<(), std::io::Error> = async {
+            let file = tokio::fs::OpenOptions::new().write(true).open(tmp).await?;
+            file.set_len(self.staging_len).await?;
+            file.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!(
+                path = %tmp.display(),
+                error = %e,
+                "Failed to roll back encrypted TUS staging file"
+            );
+        }
+        if let Err(e) = write_tail_sync(&self.tail_path, &self.dek, &self.file_id, &self.old_tail) {
+            tracing::warn!(
+                path = %self.tail_path.display(),
+                error = %e,
+                "Failed to roll back encrypted TUS tail"
+            );
+        }
+    }
 }
 
 /// What to do when the target name is already taken (`conflict` metadata key).
@@ -292,7 +386,18 @@ pub(crate) async fn create_upload(
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        opts.open(&tmp).await.map_err(AppError::Io)?;
+        let mut file = opts.open(&tmp).await.map_err(AppError::Io)?;
+        if state.crypto.enabled() {
+            let master_key = state
+                .crypto
+                .master_key()
+                .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?;
+            let (header, _dek) = crypto::create_staging_header(master_key)?;
+            file.write_all(&header.to_bytes())
+                .await
+                .map_err(AppError::Io)?;
+            file.sync_all().await.map_err(AppError::Io)?;
+        }
     }
 
     let expires_at = chrono::Utc::now() + chrono::Duration::hours(expiry_hours as i64);
@@ -534,9 +639,24 @@ pub(crate) async fn append_chunk(
     let already_moved =
         received_bytes >= total_bytes && matches!(tokio::fs::try_exists(&tmp).await, Ok(false));
 
+    let mut encrypted_rollback: Option<EncryptedRollback> = None;
     let chunk_len = if already_moved {
         reject_data_after_move(expected_checksum.is_some(), body).await?;
         0
+    } else if encrypted_staging(&tmp).await? {
+        let tail = tail_path(&state.config.cache_dir, &upload_id);
+        let (written, rollback) = append_encrypted_chunk(
+            &state,
+            &tmp,
+            &tail,
+            received_bytes,
+            total_bytes,
+            body,
+            &expected_checksum,
+        )
+        .await?;
+        encrypted_rollback = Some(rollback);
+        written
     } else {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -629,7 +749,11 @@ pub(crate) async fn append_chunk(
         .await
     };
     if let Err(err) = update_result {
-        rollback_temp_file(&tmp, received_bytes).await;
+        if let Some(rollback) = encrypted_rollback {
+            rollback.restore(&tmp).await;
+        } else {
+            rollback_temp_file(&tmp, received_bytes).await;
+        }
         return Err(err);
     }
 
@@ -667,6 +791,273 @@ async fn rollback_temp_file(tmp: &std::path::Path, received_bytes: i64) {
             "Failed to roll back TUS temp file after finalization failure"
         );
     }
+}
+
+/// Streams one PATCH body into encrypted staging: full 64 KiB chunks are
+/// appended to the staging file, the partial tail lives in an encrypted tail
+/// file, and only the final header is re-wrapped at completion.
+async fn append_encrypted_chunk(
+    state: &AppState,
+    tmp: &FsPath,
+    tail: &FsPath,
+    received_bytes: i64,
+    total_bytes: i64,
+    body: Body,
+    expected_checksum: &Option<Vec<u8>>,
+) -> Result<(i64, EncryptedRollback), AppError> {
+    let master_key = state
+        .crypto
+        .master_key()
+        .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tmp)
+        .await
+        .map_err(AppError::Io)?;
+    let mut header_bytes = [0u8; crypto::HEADER_LEN];
+    file.read_exact(&mut header_bytes)
+        .await
+        .map_err(AppError::Io)?;
+    let header = crypto::FileEnvelopeHeader::parse(&header_bytes)?;
+    let dek = crypto::unwrap_header_dek(master_key, &header)?;
+    let file_id = header.file_id;
+
+    let chunk_size = crypto::CHUNK_SIZE as i64;
+    let old_full = (received_bytes / chunk_size) as u64;
+    let old_tail_len = (received_bytes % chunk_size) as usize;
+    let record_len = (crypto::CHUNK_SIZE + crypto::TAG_LEN) as u64;
+    let old_staging_len = crypto::HEADER_LEN as u64 + old_full * record_len;
+    let actual_len = tokio::fs::metadata(tmp).await.map_err(AppError::Io)?.len();
+    if actual_len != old_staging_len {
+        return Err(AppError::Internal(
+            "encrypted TUS staging length does not match offset".into(),
+        ));
+    }
+
+    let old_tail = if old_tail_len > 0 {
+        let record = tokio::fs::read(tail).await.map_err(AppError::Io)?;
+        let plain = crypto::decrypt_tail(&dek, &file_id, &record)?;
+        if plain.len() != old_tail_len {
+            return Err(AppError::Internal(
+                "encrypted TUS tail length mismatch".into(),
+            ));
+        }
+        plain
+    } else {
+        Vec::new()
+    };
+
+    let rollback = EncryptedRollback {
+        staging_len: old_staging_len,
+        tail_path: tail.to_path_buf(),
+        old_tail: old_tail.clone(),
+        file_id,
+        dek: dek.clone(),
+    };
+
+    file.seek(std::io::SeekFrom::Start(old_staging_len))
+        .await
+        .map_err(AppError::Io)?;
+    let mut buffer = old_tail;
+    let mut chunk_index = old_full;
+
+    let max_chunk = total_bytes - received_bytes;
+    let max_request = state.config.max_upload_bytes as u64;
+    let mut written: i64 = 0;
+    let mut hasher = Sha256::new();
+    let mut stream = body.into_data_stream();
+    let mut failure: Option<AppError> = None;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                failure = Some(AppError::BadRequest(format!(
+                    "Failed to read request body: {e}"
+                )));
+                break;
+            }
+        };
+
+        written += bytes.len() as i64;
+        if written as u64 > max_request {
+            failure = Some(AppError::BadRequest(format!(
+                "Request body exceeds maximum allowed size {max_request}"
+            )));
+            break;
+        }
+        if written > max_chunk {
+            failure = Some(AppError::BadRequest(format!(
+                "Chunk exceeds declared Upload-Length ({total_bytes})"
+            )));
+            break;
+        }
+
+        hasher.update(&bytes);
+
+        let mut data = &bytes[..];
+        while !data.is_empty() {
+            if buffer.len() == crypto::CHUNK_SIZE {
+                match flush_staged_chunk(&mut file, &mut buffer, &dek, &file_id, chunk_index).await
+                {
+                    Ok(()) => chunk_index += 1,
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            let space = crypto::CHUNK_SIZE - buffer.len();
+            let take = space.min(data.len());
+            buffer.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        if failure.is_some() {
+            break;
+        }
+    }
+
+    if failure.is_none() {
+        if let Err(e) = file.flush().await {
+            failure = Some(AppError::Io(e));
+        }
+    }
+    if failure.is_none() {
+        if let Some(expected) = expected_checksum {
+            let digest = hasher.finalize();
+            if digest.as_slice() != expected.as_slice() {
+                failure = Some(AppError::ChecksumMismatch);
+            }
+        }
+    }
+    if let Some(err) = failure {
+        rollback.restore(tmp).await;
+        return Err(err);
+    }
+
+    let new_offset = received_bytes + written;
+    // A full buffer is only known not to be the final chunk when more bytes
+    // are still expected; otherwise it stays in the encrypted tail file for
+    // completion to encrypt with `is_last = true`.
+    if new_offset < total_bytes && buffer.len() == crypto::CHUNK_SIZE {
+        if let Err(e) =
+            flush_staged_chunk(&mut file, &mut buffer, &dek, &file_id, chunk_index).await
+        {
+            rollback.restore(tmp).await;
+            return Err(e);
+        }
+    }
+    if let Err(e) = write_tail_sync(tail, &dek, &file_id, &buffer) {
+        rollback.restore(tmp).await;
+        return Err(e);
+    }
+    if let Err(e) = file.sync_all().await {
+        rollback.restore(tmp).await;
+        return Err(AppError::Io(e));
+    }
+    Ok((written, rollback))
+}
+
+async fn flush_staged_chunk(
+    file: &mut tokio::fs::File,
+    buffer: &mut Vec<u8>,
+    dek: &[u8; crypto::DEK_LEN],
+    file_id: &[u8; 16],
+    chunk_index: u64,
+) -> Result<(), AppError> {
+    let ciphertext = crypto::encrypt_chunk_with_dek(dek, file_id, chunk_index, false, buffer)?;
+    file.write_all(&ciphertext).await.map_err(AppError::Io)?;
+    buffer.clear();
+    Ok(())
+}
+
+/// Completes encrypted staging: appends the final chunk (`is_last = true`),
+/// writes the final `plaintext_size`, and re-wraps the DEK with header bytes
+/// `0..40` as AAD. Idempotent once the header carries the final size.
+async fn finalize_encrypted_staging(
+    state: &AppState,
+    upload_id: &str,
+    tmp: &FsPath,
+    total_bytes: i64,
+) -> Result<(), AppError> {
+    let master_key = state
+        .crypto
+        .master_key()
+        .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?;
+    let total = total_bytes as u64;
+    let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tmp)
+        .await
+        .map_err(AppError::Io)?;
+    let mut header_bytes = [0u8; crypto::HEADER_LEN];
+    file.read_exact(&mut header_bytes)
+        .await
+        .map_err(AppError::Io)?;
+    let header = crypto::FileEnvelopeHeader::parse(&header_bytes)?;
+    let tail = tail_path(&state.config.cache_dir, upload_id);
+    if total > 0 && header.plaintext_size == total {
+        let _ = tokio::fs::remove_file(&tail).await;
+        return Ok(());
+    }
+    let dek = crypto::unwrap_header_dek(master_key, &header)?;
+
+    let record_len = (crypto::CHUNK_SIZE + crypto::TAG_LEN) as u64;
+    let staging_len = tokio::fs::metadata(tmp).await.map_err(AppError::Io)?.len();
+    let body_len = staging_len
+        .checked_sub(crypto::HEADER_LEN as u64)
+        .ok_or_else(|| AppError::Internal("encrypted staging file is truncated".into()))?;
+    if body_len % record_len != 0 {
+        return Err(AppError::Internal(
+            "encrypted staging length is invalid".into(),
+        ));
+    }
+    let full_chunks = body_len / record_len;
+    let expected_full = if total == 0 {
+        0
+    } else {
+        (total - 1) / crypto::CHUNK_SIZE as u64
+    };
+    if full_chunks != expected_full {
+        return Err(AppError::Internal(
+            "encrypted staging chunk count does not match upload length".into(),
+        ));
+    }
+
+    let tail_len = total - full_chunks * crypto::CHUNK_SIZE as u64;
+    file.seek(std::io::SeekFrom::Start(staging_len))
+        .await
+        .map_err(AppError::Io)?;
+    if tail_len > 0 {
+        let record = tokio::fs::read(&tail).await.map_err(AppError::Io)?;
+        let tail_plain = crypto::decrypt_tail(&dek, &header.file_id, &record)?;
+        if tail_plain.len() as u64 != tail_len {
+            return Err(AppError::Internal(
+                "encrypted staging tail length mismatch".into(),
+            ));
+        }
+        let ciphertext =
+            crypto::encrypt_chunk_with_dek(&dek, &header.file_id, full_chunks, true, &tail_plain)?;
+        file.write_all(&ciphertext).await.map_err(AppError::Io)?;
+    }
+
+    let final_header = crypto::finalize_header(master_key, &header, &dek, total)?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(AppError::Io)?;
+    file.write_all(&final_header.to_bytes())
+        .await
+        .map_err(AppError::Io)?;
+    file.flush().await.map_err(AppError::Io)?;
+    file.sync_all().await.map_err(AppError::Io)?;
+    match tokio::fs::remove_file(&tail).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(path = %tail.display(), "Failed to remove TUS tail file: {e}"),
+    }
+    Ok(())
 }
 
 /// There is no staging file to append to or verify, so refuse rather than drop
@@ -710,7 +1101,10 @@ async fn require_owner(state: &AppState, upload_id: &str, caller: &Caller) -> Re
 /// Bytes a finished upload adds: less than its size when it replaces a file.
 async fn added_bytes(target: &FsPath, total_bytes: i64, conflict: Conflict) -> u64 {
     let replaced = match conflict {
-        Conflict::Replace => tokio::fs::metadata(target).await.map_or(0, |m| m.len()),
+        Conflict::Replace => match tokio::fs::metadata(target).await {
+            Ok(metadata) => crypto::plaintext_len(target, &metadata).unwrap_or(metadata.len()),
+            Err(_) => 0,
+        },
         Conflict::Rename | Conflict::Fail => 0,
     };
     (total_bytes as u64).saturating_sub(replaced)
@@ -789,6 +1183,14 @@ async fn complete_upload(
             if let Err(err) = caller.check_quota(&state.canonical_root, &rel, added).await {
                 discard_failed_upload(state, upload_id, &tmp).await;
                 return Err(err);
+            }
+            if encrypted_staging(&tmp).await? {
+                if let Err(err) =
+                    finalize_encrypted_staging(state, upload_id, &tmp, total_bytes).await
+                {
+                    discard_failed_upload(state, upload_id, &tmp).await;
+                    return Err(err);
+                }
             }
             move_upload(state, upload_id, &tmp, &dest_dir, &filename, total_bytes).await?
         }
@@ -1114,6 +1516,7 @@ async fn discard_failed_upload(state: &AppState, upload_id: &str, tmp: &std::pat
     })
     .await;
     let _ = tokio::fs::remove_file(tmp).await;
+    let _ = tokio::fs::remove_file(tail_path(&state.config.cache_dir, upload_id)).await;
     let _ = tokio::fs::remove_file(marker_path(&state.config.cache_dir, upload_id)).await;
     UPLOAD_LOCKS.remove(upload_id);
 }
@@ -1165,6 +1568,7 @@ pub(crate) async fn cancel_upload(
 
     let tmp = temp_path(&state.config.cache_dir, &upload_id);
     let _ = tokio::fs::remove_file(&tmp).await;
+    let _ = tokio::fs::remove_file(tail_path(&state.config.cache_dir, &upload_id)).await;
     let _ = tokio::fs::remove_file(marker_path(&state.config.cache_dir, &upload_id)).await;
 
     let mut resp_headers = HeaderMap::new();
@@ -1257,6 +1661,7 @@ async fn expire_upload(
         change_log::record_best_effort(db, &path, ChangeKind::Modified, None).await;
     }
     let _ = tokio::fs::remove_file(&tmp).await;
+    let _ = tokio::fs::remove_file(tail_path(cache_dir, upload_id)).await;
     let _ = tokio::fs::remove_file(&marker).await;
     UPLOAD_LOCKS.remove(upload_id);
     Ok(())
