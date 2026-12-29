@@ -97,15 +97,9 @@ pub(crate) fn relative_path_string(path: &Path) -> String {
         .join("/")
 }
 
-/// Validator for a file entity, derived from size and modification time.
-/// Downloads and writes use the same value so an If-Match from a download or
-/// file-info response works on the next save.
-pub(crate) fn etag(metadata: &std::fs::Metadata) -> String {
-    etag_from_size(metadata.len(), metadata)
-}
-
-/// Like [`etag`], but hashes the plaintext size so encrypted files and
-/// plaintext files with the same content length produce comparable validators.
+/// Validator for a file entity, derived from plaintext size and modification
+/// time. Downloads, listings and writes use the same value so an If-Match from
+/// a download or file-info response works on the next save.
 pub(crate) fn etag_for(path: &Path, metadata: &std::fs::Metadata) -> String {
     let size = crate::services::crypto::plaintext_len(path, metadata).unwrap_or(metadata.len());
     etag_from_size(size, metadata)
@@ -399,7 +393,8 @@ pub(crate) async fn write_file(
             .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?
             .clone();
         // Establish the replacement file (and its Unix mode) before writing.
-        create_replacement(&tmp_path, file_path).await?;
+        let replacement = create_replacement(&tmp_path, file_path).await?;
+        drop(replacement.into_std().await);
         let write_path = tmp_path.clone();
         let data = content.to_vec();
         let result = tokio::task::spawn_blocking(move || {

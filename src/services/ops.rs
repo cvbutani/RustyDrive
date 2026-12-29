@@ -18,6 +18,7 @@ use crate::error::AppError;
 use crate::services::access::{self, Caller};
 use crate::services::activity::{self, Action};
 use crate::services::change_log::{self, ChangeKind};
+use crate::services::crypto::{self, MasterKey};
 use crate::services::file_ops;
 use crate::services::search_index::is_reserved;
 use crate::state::AppState;
@@ -227,16 +228,21 @@ pub(crate) async fn publish_file(
     let found = tokio::fs::symlink_metadata(target).await.ok();
     let created = found.is_none();
     let rel = rel_of(state, target);
-    let replaced = found.as_ref().map_or(0, |m| m.len());
-    let added = tokio::fs::metadata(tmp)
-        .await?
-        .len()
-        .saturating_sub(replaced);
+    let replaced = found
+        .as_ref()
+        .map_or(0, |m| crypto::plaintext_len(target, m).unwrap_or(m.len()));
+    let staged_metadata = tokio::fs::metadata(tmp).await?;
+    let staged_size = crypto::plaintext_len(tmp, &staged_metadata).unwrap_or(staged_metadata.len());
+    let added = staged_size.saturating_sub(replaced);
     caller
         .check_quota(&state.canonical_root, &rel, added)
         .await?;
     // Windows and macOS create a file empty before writing it.
-    if keep_history && found.is_some_and(|m| m.is_file() && m.len() > 0) {
+    if keep_history
+        && found
+            .as_ref()
+            .is_some_and(|m| m.is_file() && crypto::plaintext_len(target, m).unwrap_or(m.len()) > 0)
+    {
         snapshot(state, target).await?;
     }
     tokio::fs::rename(tmp, target).await?;
@@ -303,7 +309,7 @@ async fn copy_to(
             Ok(if metadata.is_dir() {
                 access::folder_size(&from)
             } else {
-                metadata.len()
+                crypto::plaintext_len_blocking(&from, &metadata).unwrap_or(metadata.len())
             })
         })
         .await?;
@@ -317,7 +323,13 @@ async fn copy_to(
         let (from, staged) = (source.path.clone(), tmp.clone());
         let blocked = state.blocked_extensions.clone();
         let max_bytes = state.config.max_file_bytes;
-        blocking(move || copy_tree(&from, &staged, &blocked, max_bytes, 0)).await?;
+        let master_key = if state.crypto.enabled() {
+            state.crypto.master_key().cloned()
+        } else {
+            None
+        };
+        blocking(move || copy_tree(&from, &staged, &blocked, max_bytes, master_key.as_ref(), 0))
+            .await?;
 
         if found.is_some() && conflict == Conflict::Replace {
             snapshot(state, &to).await?;
@@ -598,12 +610,15 @@ fn check_tree(dir: &Path, blocked: &Arc<HashSet<String>>, depth: usize) -> Resul
 }
 
 /// Copies the file or folder `from` to the unused path `to`, never following a
-/// link. `max_bytes` limits each file; 0 is no limit.
+/// link. `max_bytes` limits each file's plaintext size; 0 is no limit. With a
+/// master key, files are decrypted while reading and re-encrypted with fresh
+/// `file_id` and DEK values.
 fn copy_tree(
     from: &Path,
     to: &Path,
     blocked: &Arc<HashSet<String>>,
     max_bytes: u64,
+    master_key: Option<&MasterKey>,
     depth: usize,
 ) -> Result<(), AppError> {
     let metadata = std::fs::symlink_metadata(from)?;
@@ -612,7 +627,14 @@ fn copy_tree(
         std::fs::create_dir(to)?;
         for child in children {
             let target = to.join(child.file_name());
-            copy_tree(&child.path(), &target, blocked, max_bytes, depth + 1)?;
+            copy_tree(
+                &child.path(),
+                &target,
+                blocked,
+                max_bytes,
+                master_key,
+                depth + 1,
+            )?;
         }
         return Ok(());
     }
@@ -621,8 +643,35 @@ fn copy_tree(
     }
     let limit = if max_bytes == 0 { u64::MAX } else { max_bytes };
     let too_large = || AppError::BadRequest("File exceeds the maximum file size".into());
-    if metadata.len() > limit {
+    let plaintext_size = crypto::plaintext_len_blocking(from, &metadata).unwrap_or(metadata.len());
+    if plaintext_size > limit {
         return Err(too_large());
+    }
+    if let Some(key) = master_key {
+        // Reserve the destination name first so duplicate entries cannot race.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let mut reader = crypto::open_decrypted_reader(Some(key), from)?;
+        let mut writer = crypto::EncryptedFileWriter::create(to, key)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            copied += n as u64;
+            if copied > limit {
+                return Err(too_large());
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.finish()?;
+        #[cfg(unix)]
+        std::fs::set_permissions(to, metadata.permissions())?;
+        return Ok(());
     }
     // One byte more than allowed, to notice a file that has grown.
     let mut source = std::fs::File::open(from)?.take(limit.saturating_add(1));
@@ -655,7 +704,7 @@ mod tests {
         for (limit, ok) in [(0, true), (4, true), (3, false)] {
             let to = dir.path().join(format!("to{limit}"));
             assert_eq!(
-                copy_tree(&from, &to, &none, limit, 0).is_ok(),
+                copy_tree(&from, &to, &none, limit, None, 0).is_ok(),
                 ok,
                 "{limit}"
             );

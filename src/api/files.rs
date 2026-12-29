@@ -543,18 +543,8 @@ pub(crate) struct DeleteQuery {
     permanent: Option<bool>,
 }
 
-/// Enforces `If-Match` / `If-None-Match` against the current file entity.
-/// `metadata` is `None` when the path does not exist.
-pub(crate) fn check_preconditions(
-    headers: &HeaderMap,
-    metadata: Option<&std::fs::Metadata>,
-) -> Result<(), AppError> {
-    let current = metadata.map(file_ops::etag);
-    check_preconditions_with(headers, current.as_deref())
-}
-
-/// Like [`check_preconditions`], using plaintext-based ETags for encrypted
-/// files (matching downloads and file info).
+/// Enforces `If-Match` / `If-None-Match` against the current file entity using
+/// plaintext-based ETags. `metadata` is `None` when the path does not exist.
 pub(crate) fn check_preconditions_for(
     headers: &HeaderMap,
     path: &std::path::Path,

@@ -568,7 +568,10 @@ impl Ctx {
             };
             let holds = item.is_some_and(|item| {
                 let covering = self.dav.locks.covering(&item.rel);
-                let etag = item.meta.as_ref().map(file_ops::etag);
+                let etag = item
+                    .meta
+                    .as_ref()
+                    .map(|m| file_ops::etag_for(&item.path, m));
                 list.tests.iter().all(|(negated, test)| {
                     let passed = match test {
                         Test::Token(token) => covering
@@ -594,7 +597,7 @@ impl Ctx {
     /// `If`, then `If-Match` / `If-None-Match`, then the locks in the way.
     async fn check(&self, item: &Item, changes: &[Change<'_>]) -> Result<(), Fail> {
         let tokens = self.submitted_tokens(item).await?;
-        files::check_preconditions(&self.parts.headers, item.meta.as_ref())?;
+        files::check_preconditions_for(&self.parts.headers, &item.path, item.meta.as_ref())?;
         self.dav.locks.check(changes, &tokens)?;
         Ok(())
     }
@@ -616,7 +619,7 @@ async fn get(ctx: &Ctx) -> Reply {
     // A range of a file that has changed since would splice two versions.
     if let Some(if_range) = headers.get(header::IF_RANGE) {
         let modified = meta.modified().map(http_date).unwrap_or_default();
-        if if_range.as_bytes() != file_ops::etag(&meta).as_bytes()
+        if if_range.as_bytes() != file_ops::etag_for(&item.path, &meta).as_bytes()
             && if_range.as_bytes() != modified.as_bytes()
         {
             headers.remove(header::RANGE);
@@ -824,6 +827,7 @@ struct Resource<'a> {
     href: String,
     name: &'a str,
     rel: String,
+    path: PathBuf,
     meta: &'a std::fs::Metadata,
 }
 
@@ -836,13 +840,17 @@ impl Resource<'_> {
             "resourcetype" if file => String::new(),
             "resourcetype" => "<D:collection/>".into(),
             "displayname" => escape(self.name),
-            "getcontentlength" if file => meta.len().to_string(),
+            "getcontentlength" if file => {
+                crate::services::crypto::plaintext_len_blocking(&self.path, meta)
+                    .unwrap_or(meta.len())
+                    .to_string()
+            }
             "getcontenttype" if file => escape(
                 mime_guess::from_path(self.name)
                     .first_or_octet_stream()
                     .essence_str(),
             ),
-            "getetag" if file => escape(&file_ops::etag(meta)),
+            "getetag" if file => escape(&file_ops::etag_for(&self.path, meta)),
             "getlastmodified" => http_date(meta.modified().ok()?),
             "creationdate" => chrono::DateTime::<chrono::Utc>::from(
                 meta.created().or_else(|_| meta.modified()).ok()?,
@@ -969,16 +977,24 @@ async fn propfind(ctx: &Ctx, body: Body) -> Reply {
         href: href(requested.clone(), meta.is_dir()),
         name: ctx.segments.last().map_or("", String::as_str),
         rel: item.rel.clone(),
+        path: item.path.clone(),
         meta,
     }
     .write(&mut out, &wanted, ctx, quota);
     for (name, meta) in &children {
-        let rel = if item.rel == ctx.caller.scope.home() && name == ctx.caller.scope.shared_name() {
+        let shared_child =
+            item.rel == ctx.caller.scope.home() && name == ctx.caller.scope.shared_name();
+        let rel = if shared_child {
             access::SHARED_DIR.to_string()
         } else if item.rel.is_empty() {
             name.clone()
         } else {
             format!("{}/{name}", item.rel)
+        };
+        let child_path = if shared_child {
+            ctx.dav.state.canonical_root.join(access::SHARED_DIR)
+        } else {
+            item.path.join(name)
         };
         Resource {
             href: href(
@@ -987,6 +1003,7 @@ async fn propfind(ctx: &Ctx, body: Body) -> Reply {
             ),
             name,
             rel,
+            path: child_path,
             meta,
         }
         .write(&mut out, &wanted, ctx, quota);
@@ -1086,7 +1103,9 @@ async fn put(ctx: Arc<Ctx>, body: Body) -> Reply {
 
     let target = put_target(&ctx).await?;
     // Stop at the quota instead of filling the disk first.
-    let replaced = target.meta.as_ref().map_or(0, |m| m.len());
+    let replaced = target.meta.as_ref().map_or(0, |m| {
+        crate::services::crypto::plaintext_len(&target.path, m).unwrap_or(m.len())
+    });
     let allowance = ctx
         .caller
         .quota_left(&ctx.dav.state.canonical_root, &target.rel)
@@ -1101,7 +1120,51 @@ async fn put(ctx: Arc<Ctx>, body: Body) -> Reply {
             .path
             .with_file_name(format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4())),
     );
-    {
+    let master_key = if ctx.dav.state.crypto.enabled() {
+        Some(
+            ctx.dav
+                .state
+                .crypto
+                .master_key()
+                .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?
+                .clone(),
+        )
+    } else {
+        None
+    };
+    if let Some(key) = master_key {
+        // Create the replacement first so Unix mode handling matches plaintext.
+        let replacement = file_ops::create_replacement(&staged.0, &target.path).await?;
+        drop(replacement.into_std().await);
+        let mut writer = crate::services::crypto::EncryptedFileWriter::create(&staged.0, &key)
+            .map_err(AppError::from)?;
+        let mut stream = body.into_data_stream();
+        let mut total = 0u64;
+        while let Some(chunk) = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        {
+            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+            total += chunk.len() as u64;
+            if total > limit {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
+            }
+            if over_quota(total) {
+                return Err(AppError::QuotaExceeded.into());
+            }
+            writer.write_all(&chunk).map_err(AppError::from)?;
+        }
+        if declared.iter().any(|length| *length != total) {
+            return Err(StatusCode::BAD_REQUEST.into());
+        }
+        writer.finish().map_err(AppError::from)?;
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged.0)
+            .await?
+            .sync_all()
+            .await?;
+    } else {
         let mut file = file_ops::create_replacement(&staged.0, &target.path).await?;
         let mut stream = body.into_data_stream();
         let mut total = 0u64;
@@ -1146,7 +1209,11 @@ async fn put(ctx: Arc<Ctx>, body: Body) -> Reply {
         } else {
             StatusCode::NO_CONTENT
         };
-        Ok((status, [(header::ETAG, file_ops::etag(&meta))]).into_response())
+        Ok((
+            status,
+            [(header::ETAG, file_ops::etag_for(&target.path, &meta))],
+        )
+            .into_response())
     })
     .await
 }

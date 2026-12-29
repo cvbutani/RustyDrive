@@ -679,6 +679,125 @@ pub fn write_encrypted_file(
     writer.finish()
 }
 
+// ── Resumable-upload (TUS) staging helpers ───────────────────────────────────
+
+/// Last byte of a tail-buffer nonce; distinct from chunk nonces (whose bytes
+/// after index 9 are zero).
+pub const TAIL_NONCE_DOMAIN: u8 = 0x01;
+const TAIL_NONCE_PREFIX_LEN: usize = NONCE_LEN - 1;
+const TAIL_AAD_SUFFIX: &[u8] = b"RFENC1-TAIL-V1";
+
+/// Builds a placeholder staging header (`plaintext_size = 0`) and a fresh DEK
+/// wrapped under `master_key` with header bytes `0..40` as AAD.
+pub fn create_staging_header(
+    master_key: &MasterKey,
+) -> Result<(FileEnvelopeHeader, Zeroizing<[u8; DEK_LEN]>), CryptoError> {
+    let file_id: [u8; 16] = random_bytes();
+    let dek = Zeroizing::new(random_bytes::<DEK_LEN>());
+    let header = build_header(master_key, file_id, 0, &dek)?;
+    Ok((header, dek))
+}
+
+/// Unwraps the per-upload DEK from a staging header using bytes `0..40` as AAD.
+pub fn unwrap_header_dek(
+    master_key: &MasterKey,
+    header: &FileEnvelopeHeader,
+) -> Result<Zeroizing<[u8; DEK_LEN]>, CryptoError> {
+    let aad = header.aad();
+    unwrap_dek(
+        master_key,
+        &header.wrapped_dek_nonce,
+        &header.wrapped_dek_ct,
+        &aad,
+    )
+}
+
+/// Re-wraps `dek` for a completed upload: writes the final `plaintext_size`
+/// and authenticates the final header bytes `0..40` as AAD.
+pub fn finalize_header(
+    master_key: &MasterKey,
+    header: &FileEnvelopeHeader,
+    dek: &[u8; DEK_LEN],
+    plaintext_size: u64,
+) -> Result<FileEnvelopeHeader, CryptoError> {
+    build_header(master_key, header.file_id, plaintext_size, dek)
+}
+
+/// Encrypts one chunk with a caller-supplied DEK (for resumable staging).
+pub fn encrypt_chunk_with_dek(
+    dek: &[u8; DEK_LEN],
+    file_id: &[u8; 16],
+    chunk_index: u64,
+    is_last: bool,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    encrypt_chunk(dek, file_id, chunk_index, is_last, plaintext)
+}
+
+fn tail_aad(file_id: &[u8; 16]) -> [u8; 16 + TAIL_AAD_SUFFIX.len()] {
+    let mut aad = [0u8; 16 + TAIL_AAD_SUFFIX.len()];
+    aad[..16].copy_from_slice(file_id);
+    aad[16..].copy_from_slice(TAIL_AAD_SUFFIX);
+    aad
+}
+
+/// Encrypts a TUS partial-chunk tail buffer. Record layout: 24-byte nonce
+/// (random prefix, `nonce[23] = TAIL_NONCE_DOMAIN`) followed by ciphertext+tag.
+pub fn encrypt_tail(
+    dek: &[u8; DEK_LEN],
+    file_id: &[u8; 16],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let mut nonce = [0u8; NONCE_LEN];
+    let prefix: [u8; TAIL_NONCE_PREFIX_LEN] = random_bytes();
+    nonce[..TAIL_NONCE_PREFIX_LEN].copy_from_slice(&prefix);
+    nonce[NONCE_LEN - 1] = TAIL_NONCE_DOMAIN;
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &tail_aad(file_id),
+            },
+        )
+        .map_err(|_| CryptoError::AuthenticationFailed("failed to encrypt tail".into()))?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts a tail record produced by [`encrypt_tail`].
+pub fn decrypt_tail(
+    dek: &[u8; DEK_LEN],
+    file_id: &[u8; 16],
+    record: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if record.len() < NONCE_LEN + TAG_LEN {
+        return Err(CryptoError::AuthenticationFailed(
+            "tail record is too short".into(),
+        ));
+    }
+    let nonce = &record[..NONCE_LEN];
+    if nonce[NONCE_LEN - 1] != TAIL_NONCE_DOMAIN {
+        return Err(CryptoError::AuthenticationFailed(
+            "tail record has wrong nonce domain".into(),
+        ));
+    }
+    let ct = &record[NONCE_LEN..];
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: &tail_aad(file_id),
+            },
+        )
+        .map_err(|_| CryptoError::AuthenticationFailed("tail failed authentication".into()))
+}
+
 /// Runtime encryption context attached to `AppState`.
 #[derive(Default)]
 pub struct StorageCrypto {
@@ -1031,4 +1150,119 @@ async fn produce_encrypted(
         idx += 1;
     }
     Ok(())
+}
+
+/// Synchronous decrypted file reader, for `spawn_blocking` callers such as
+/// archive streaming, extraction, and directory copies. Plaintext files pass
+/// through transparently; `RFENC1` files are validated on open and decrypted
+/// chunk by chunk.
+pub enum DecryptedReader {
+    Plain(std::fs::File),
+    Encrypted(EncryptedReadState),
+}
+
+pub struct EncryptedReadState {
+    file: std::fs::File,
+    dek: Zeroizing<[u8; DEK_LEN]>,
+    file_id: [u8; 16],
+    plaintext_size: u64,
+    num_chunks: u64,
+    next_chunk: u64,
+    chunk_buf: Vec<u8>,
+    pos: usize,
+}
+
+/// Opens a blocking decrypted reader over a plaintext or `RFENC1` file.
+pub fn open_decrypted_reader(
+    master_key: Option<&MasterKey>,
+    path: impl AsRef<Path>,
+) -> Result<DecryptedReader, CryptoError> {
+    let path = path.as_ref();
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < MAGIC.len() as u64 {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(DecryptedReader::Plain(file));
+    }
+    let mut header_bytes = [0u8; HEADER_LEN];
+    file.read_exact(&mut header_bytes[..MAGIC.len()])?;
+    if header_bytes[..MAGIC.len()] != MAGIC {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(DecryptedReader::Plain(file));
+    }
+    if let Err(e) = file.read_exact(&mut header_bytes[MAGIC.len()..]) {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Err(CryptoError::InvalidHeader("truncated header".into()));
+        }
+        return Err(CryptoError::Io(e));
+    }
+    let header = FileEnvelopeHeader::parse(&header_bytes)?;
+    validate_file_len(&header, file_len)?;
+    let key = master_key.ok_or(CryptoError::MissingKey)?;
+    let aad = header.aad();
+    let dek = unwrap_dek(key, &header.wrapped_dek_nonce, &header.wrapped_dek_ct, &aad)?;
+    let num_chunks = if header.plaintext_size == 0 {
+        0
+    } else {
+        header.plaintext_size.div_ceil(CHUNK_SIZE as u64)
+    };
+    Ok(DecryptedReader::Encrypted(EncryptedReadState {
+        file,
+        dek,
+        file_id: header.file_id,
+        plaintext_size: header.plaintext_size,
+        num_chunks,
+        next_chunk: 0,
+        chunk_buf: Vec::new(),
+        pos: 0,
+    }))
+}
+
+impl std::io::Read for DecryptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(file) => file.read(buf),
+            Self::Encrypted(state) => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                loop {
+                    if state.pos < state.chunk_buf.len() {
+                        let n = (state.chunk_buf.len() - state.pos).min(buf.len());
+                        buf[..n].copy_from_slice(&state.chunk_buf[state.pos..state.pos + n]);
+                        state.pos += n;
+                        return Ok(n);
+                    }
+                    if state.next_chunk >= state.num_chunks {
+                        return Ok(0);
+                    }
+                    let idx = state.next_chunk;
+                    let is_last = idx + 1 == state.num_chunks;
+                    let chunk_plain_start = idx * CHUNK_SIZE as u64;
+                    let chunk_plain_len = if is_last {
+                        state.plaintext_size - chunk_plain_start
+                    } else {
+                        CHUNK_SIZE as u64
+                    };
+                    let mut ct = vec![0u8; chunk_plain_len as usize + TAG_LEN];
+                    if let Err(e) = state.file.read_exact(&mut ct) {
+                        return Err(if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("chunk {idx} is truncated"),
+                            )
+                        } else {
+                            e
+                        });
+                    }
+                    let pt = decrypt_chunk(&state.dek, &state.file_id, idx, is_last, &ct).map_err(
+                        |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()),
+                    )?;
+                    state.chunk_buf = pt;
+                    state.pos = 0;
+                    state.next_chunk += 1;
+                }
+            }
+        }
+    }
 }

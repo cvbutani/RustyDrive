@@ -12,6 +12,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::AppError;
+use crate::services::crypto::{self, EncryptedFileWriter, MasterKey};
 
 /// Zip-bomb guard: total uncompressed bytes a single extraction may produce.
 pub(crate) const MAX_EXTRACT_TOTAL_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
@@ -104,7 +105,11 @@ fn options_for(path: &Path, size: u64) -> SimpleFileOptions {
 /// seeking back to patch local headers, so `out` only needs `Write` (it is
 /// bridged to the HTTP response body by the caller). Directories are walked
 /// recursively; symlinks are skipped entirely, matching the search indexer.
-pub(crate) fn write_zip<W: Write>(out: W, sources: &[ZipSource]) -> Result<(), AppError> {
+pub(crate) fn write_zip<W: Write>(
+    out: W,
+    sources: &[ZipSource],
+    master_key: Option<&MasterKey>,
+) -> Result<(), AppError> {
     let mut zip = ZipWriter::new_stream(out);
 
     for source in sources {
@@ -116,13 +121,22 @@ pub(crate) fn write_zip<W: Write>(out: W, sources: &[ZipSource]) -> Result<(), A
         }
 
         if metadata.is_dir() {
-            zip_dir_recursive(&mut zip, &source.abs_path, &source.entry_name, 0)?;
+            zip_dir_recursive(
+                &mut zip,
+                &source.abs_path,
+                &source.entry_name,
+                master_key,
+                0,
+            )?;
         } else {
+            let size = crypto::plaintext_len_blocking(&source.abs_path, &metadata)
+                .unwrap_or(metadata.len());
             zip_file(
                 &mut zip,
                 &source.abs_path,
                 &source.entry_name,
-                metadata.len(),
+                size,
+                master_key,
             )?;
         }
     }
@@ -136,9 +150,10 @@ fn zip_file<W: Write + std::io::Seek>(
     path: &Path,
     entry_name: &str,
     size: u64,
+    master_key: Option<&MasterKey>,
 ) -> Result<(), AppError> {
     zip.start_file(entry_name, options_for(path, size))?;
-    let mut file = File::open(path).map_err(AppError::Io)?;
+    let mut file = crypto::open_decrypted_reader(master_key, path)?;
     std::io::copy(&mut file, zip).map_err(AppError::Io)?;
     Ok(())
 }
@@ -147,6 +162,7 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
     zip: &mut ZipWriter<W>,
     dir: &Path,
     prefix: &str,
+    master_key: Option<&MasterKey>,
     depth: usize,
 ) -> Result<(), AppError> {
     if depth >= MAX_WALK_DEPTH {
@@ -188,10 +204,13 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
         let entry_name = format!("{prefix}/{name}");
 
         if file_type.is_dir() {
-            zip_dir_recursive(zip, &path, &entry_name, depth + 1)?;
+            zip_dir_recursive(zip, &path, &entry_name, master_key, depth + 1)?;
         } else {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            zip_file(zip, &path, &entry_name, size)?;
+            let size = entry
+                .metadata()
+                .map(|m| crypto::plaintext_len_blocking(&path, &m).unwrap_or(m.len()))
+                .unwrap_or(0);
+            zip_file(zip, &path, &entry_name, size, master_key)?;
         }
     }
 
@@ -314,6 +333,8 @@ pub(crate) fn extract_archive(
     dest: &Path,
     blocked_extensions: &HashSet<String>,
     limits: &ExtractLimits,
+    archive_key: Option<&MasterKey>,
+    output_key: Option<&MasterKey>,
 ) -> Result<ExtractReport, AppError> {
     let dest_preexisted = dest.symlink_metadata().is_ok();
     create_private_dir(dest).map_err(AppError::Io)?;
@@ -324,13 +345,34 @@ pub(crate) fn extract_archive(
     ));
     create_private_dir(&staging).map_err(AppError::Io)?;
 
+    // Encrypted archives must be decrypted to an ephemeral 0600 temp file,
+    // because ZIP readers need random access.
+    let plaintext_archive = if crypto::is_encrypted_file(archive_path)? {
+        let key = archive_key
+            .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?;
+        Some(decrypt_archive_to_temp(archive_path, key)?)
+    } else {
+        None
+    };
+    let input_path = plaintext_archive
+        .as_ref()
+        .map_or(archive_path, |plain| plain.path.as_path());
+
     let result = match format {
-        ArchiveFormat::Zip => {
-            extract_zip_into(archive_path, &staging, blocked_extensions, limits.max_total)
-        }
-        ArchiveFormat::TarGz => {
-            extract_tar_gz_into(archive_path, &staging, blocked_extensions, limits.max_total)
-        }
+        ArchiveFormat::Zip => extract_zip_into(
+            input_path,
+            &staging,
+            blocked_extensions,
+            limits.max_total,
+            output_key,
+        ),
+        ArchiveFormat::TarGz => extract_tar_gz_into(
+            input_path,
+            &staging,
+            blocked_extensions,
+            limits.max_total,
+            output_key,
+        ),
     }
     .and_then(|entries| {
         promote_staged(&staging, dest, limits.hidden_name.as_deref())?;
@@ -350,6 +392,44 @@ pub(crate) fn extract_archive(
     }
 
     result
+}
+
+/// Ephemeral plaintext copy of an encrypted archive; removed on drop.
+struct EphemeralPlaintext {
+    path: PathBuf,
+}
+
+impl Drop for EphemeralPlaintext {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn decrypt_archive_to_temp(
+    archive_path: &Path,
+    key: &MasterKey,
+) -> Result<EphemeralPlaintext, AppError> {
+    let mut reader = crypto::open_decrypted_reader(Some(key), archive_path)?;
+    let path = std::env::temp_dir().join(format!(
+        ".rustydrive_archive_{}",
+        uuid::Uuid::new_v4().as_hyphenated()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(AppError::Io)?;
+    let copy = std::io::copy(&mut reader, &mut file)
+        .and_then(|_| file.sync_all())
+        .map_err(AppError::Io);
+    if let Err(e) = copy {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(EphemeralPlaintext { path })
 }
 
 /// Moves staged top-level items into `dest`, failing on the first conflict
@@ -446,12 +526,26 @@ fn entry_count_error() -> AppError {
     ))
 }
 
+struct EncryptedWriterAdapter<'a>(&'a mut EncryptedFileWriter);
+
+impl Write for EncryptedWriterAdapter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write_staged_file<R: Read>(
     staging: &Path,
     rel: &Path,
     reader: R,
     budget: &mut ExtractBudget,
     blocked_extensions: &HashSet<String>,
+    output_key: Option<&MasterKey>,
 ) -> Result<(), AppError> {
     // Blocked extension policy applies to archive extraction too.
     if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
@@ -469,14 +563,26 @@ fn write_staged_file<R: Read>(
 
     // create_new: never overwrite, even within the staging area (duplicate
     // entry names in a crafted archive).
-    let mut out = open_staged_file(&target).map_err(|e| match e.kind() {
+    let map_exists = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::AlreadyExists => AppError::BadRequest(format!(
             "Archive contains duplicate entry: {}",
             rel.display()
         )),
         _ => AppError::Io(e),
-    })?;
+    };
+    if let Some(key) = output_key {
+        drop(open_staged_file(&target).map_err(map_exists)?);
+        let mut writer = EncryptedFileWriter::create(&target, key)?;
+        let copied = {
+            let mut adapter = EncryptedWriterAdapter(&mut writer);
+            budget.copy_entry(reader, &mut adapter)
+        };
+        copied?;
+        writer.finish()?;
+        return Ok(());
+    }
 
+    let mut out = open_staged_file(&target).map_err(map_exists)?;
     budget.copy_entry(reader, &mut out)
 }
 
@@ -580,6 +686,7 @@ fn extract_zip_into(
     staging: &Path,
     blocked_extensions: &HashSet<String>,
     max_total: Option<u64>,
+    output_key: Option<&MasterKey>,
 ) -> Result<usize, AppError> {
     preflight_zip(archive_path)?;
     let file = File::open(archive_path).map_err(AppError::Io)?;
@@ -612,7 +719,14 @@ fn extract_zip_into(
         if entry.is_dir() {
             create_private_dir(&staging.join(&rel)).map_err(AppError::Io)?;
         } else {
-            write_staged_file(staging, &rel, entry, &mut budget, blocked_extensions)?;
+            write_staged_file(
+                staging,
+                &rel,
+                entry,
+                &mut budget,
+                blocked_extensions,
+                output_key,
+            )?;
         }
         written += 1;
     }
@@ -625,6 +739,7 @@ fn extract_tar_gz_into(
     staging: &Path,
     blocked_extensions: &HashSet<String>,
     max_total: Option<u64>,
+    output_key: Option<&MasterKey>,
 ) -> Result<usize, AppError> {
     let file = File::open(archive_path).map_err(AppError::Io)?;
     let decoder = flate2::read::GzDecoder::new(BufReader::new(file));
@@ -654,7 +769,14 @@ fn extract_tar_gz_into(
                 budget.copy_entry(&mut entry, &mut std::io::sink())?;
             }
             (tar::EntryType::Regular, Some(rel)) => {
-                write_staged_file(staging, &rel, entry, &mut budget, blocked_extensions)?;
+                write_staged_file(
+                    staging,
+                    &rel,
+                    entry,
+                    &mut budget,
+                    blocked_extensions,
+                    output_key,
+                )?;
             }
             // Symlinks, hard links, devices, skipped paths and empty names are
             // skipped, but their decompressed bytes still count toward the
