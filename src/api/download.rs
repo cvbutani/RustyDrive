@@ -3,12 +3,12 @@ use axum::http::{header, HeaderMap, Response, StatusCode};
 use axum::routing::get;
 use axum::{body::Body, Router};
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::api::middleware::auth::{authorize_media_request, SignedMediaParams};
 use crate::error::AppError;
 use crate::services::activity::{self, Action};
+use crate::services::crypto::StorageCrypto;
 use crate::services::file_ops;
 use crate::services::media_sign::normalize_media_path;
 use crate::state::AppState;
@@ -145,7 +145,7 @@ pub(crate) async fn download(
         .scope
         .resolve(&state.canonical_root, canonical_path)?;
     let inline = query.inline.unwrap_or(false);
-    let response = stream_file_response(resolved.path, &headers, inline).await?;
+    let response = stream_file_response(&state.crypto, resolved.path, &headers, inline).await?;
 
     // Previews and the later ranges of one download are not actions of their own.
     let starts_here = headers
@@ -170,6 +170,7 @@ pub(crate) async fn download(
 /// authenticated download endpoint and public share downloads (which always
 /// pass `inline_requested = false`).
 pub(crate) async fn stream_file_response(
+    crypto: &StorageCrypto,
     resolved: std::path::PathBuf,
     headers: &HeaderMap,
     inline_requested: bool,
@@ -182,7 +183,7 @@ pub(crate) async fn stream_file_response(
         return Err(AppError::BadRequest("Cannot download a directory".into()));
     }
 
-    let file_size = metadata.len();
+    let file_size = crate::services::crypto::plaintext_len(&resolved, &metadata)?;
 
     let modified: chrono::DateTime<chrono::Utc> = metadata
         .modified()
@@ -190,7 +191,7 @@ pub(crate) async fn stream_file_response(
         .into();
     let last_modified = modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
 
-    let etag = file_ops::etag(&metadata);
+    let etag = file_ops::etag_for(&resolved, &metadata);
 
     if let Some(if_none_match) = headers
         .get(header::IF_NONE_MATCH)
@@ -245,6 +246,7 @@ pub(crate) async fn stream_file_response(
     match range_header.and_then(|h| parse_range(h, file_size)) {
         Some(range) => {
             serve_partial(
+                crypto,
                 resolved,
                 file_size,
                 range,
@@ -264,6 +266,7 @@ pub(crate) async fn stream_file_response(
         }
         None => {
             serve_full(
+                crypto,
                 resolved,
                 file_size,
                 &mime,
@@ -276,7 +279,9 @@ pub(crate) async fn stream_file_response(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_full(
+    crypto: &StorageCrypto,
     path: std::path::PathBuf,
     file_size: u64,
     mime: &str,
@@ -284,8 +289,8 @@ async fn serve_full(
     last_modified: &str,
     etag: &str,
 ) -> Result<Response<Body>, AppError> {
-    let file = tokio::fs::File::open(&path).await.map_err(AppError::Io)?;
-    let stream = ReaderStream::new(file);
+    let reader = crypto.open_decrypted_stream(&path, None).await?;
+    let stream = ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
     Ok(Response::builder()
@@ -302,7 +307,9 @@ async fn serve_full(
         .body(body)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_partial(
+    crypto: &StorageCrypto,
     path: std::path::PathBuf,
     file_size: u64,
     range: ByteRange,
@@ -311,16 +318,13 @@ async fn serve_partial(
     last_modified: &str,
     etag: &str,
 ) -> Result<Response<Body>, AppError> {
-    let mut file = tokio::fs::File::open(&path).await.map_err(AppError::Io)?;
-
-    file.seek(std::io::SeekFrom::Start(range.start))
-        .await
-        .map_err(AppError::Io)?;
+    let reader = crypto
+        .open_decrypted_stream(&path, Some(range.start..=range.end))
+        .await?;
 
     let chunk_size = range.end - range.start + 1;
 
-    let limited = file.take(chunk_size);
-    let stream = ReaderStream::new(limited);
+    let stream = ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
     let content_range = format!("bytes {}-{}/{file_size}", range.start, range.end);

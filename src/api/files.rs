@@ -330,7 +330,9 @@ async fn browse_inner(
                 .unwrap_or(false);
 
             if is_text {
-                file_ops::read_text_content(&resolved).await.ok()
+                file_ops::read_text_content(&resolved, &state.crypto)
+                    .await
+                    .ok()
             } else {
                 None
             }
@@ -358,7 +360,7 @@ async fn browse_inner(
             entry,
             content,
             subtitles,
-            etag: Some(file_ops::etag(&metadata)),
+            etag: Some(file_ops::etag_for(&resolved, &metadata)),
         };
 
         Ok(Json(
@@ -398,14 +400,16 @@ pub(crate) async fn save_file(
         .resolve_mutable(&state.canonical_root, &user_path)?;
 
     let existing_metadata = tokio::fs::metadata(&resolved).await.ok();
-    check_preconditions(&headers, existing_metadata.as_ref())?;
+    check_preconditions_for(&headers, &resolved, existing_metadata.as_ref())?;
 
     // Check blocked file extensions.
     if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
         file_ops::check_blocked_extension(name, &state.blocked_extensions)?;
     }
 
-    let replaced = existing_metadata.as_ref().map_or(0, |m| m.len());
+    let replaced = existing_metadata.as_ref().map_or(0, |m| {
+        crate::services::crypto::plaintext_len(&resolved, m).unwrap_or(m.len())
+    });
     let added = (body.len() as u64).saturating_sub(replaced);
     caller
         .check_quota(&state.canonical_root, &rel_path, added)
@@ -425,7 +429,7 @@ pub(crate) async fn save_file(
         tracing::warn!(path = %rel_path, "Failed to snapshot file version: {e}");
     }
 
-    file_ops::write_file(&state.canonical_root, &resolved, &body).await?;
+    file_ops::write_file(&state.canonical_root, &resolved, &body, &state.crypto).await?;
 
     if let Some(parent) = resolved.parent() {
         let key = parent.to_string_lossy().into_owned();
@@ -450,7 +454,7 @@ pub(crate) async fn save_file(
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         header::ETAG,
-        HeaderValue::from_str(&file_ops::etag(&written_metadata))
+        HeaderValue::from_str(&file_ops::etag_for(&resolved, &written_metadata))
             .expect("etag is a valid header value"),
     );
 
@@ -546,11 +550,23 @@ pub(crate) fn check_preconditions(
     metadata: Option<&std::fs::Metadata>,
 ) -> Result<(), AppError> {
     let current = metadata.map(file_ops::etag);
+    check_preconditions_with(headers, current.as_deref())
+}
 
+/// Like [`check_preconditions`], using plaintext-based ETags for encrypted
+/// files (matching downloads and file info).
+pub(crate) fn check_preconditions_for(
+    headers: &HeaderMap,
+    path: &std::path::Path,
+    metadata: Option<&std::fs::Metadata>,
+) -> Result<(), AppError> {
+    let current = metadata.map(|m| file_ops::etag_for(path, m));
+    check_preconditions_with(headers, current.as_deref())
+}
+
+fn check_preconditions_with(headers: &HeaderMap, current: Option<&str>) -> Result<(), AppError> {
     if let Some(if_match) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
-        let matched = current
-            .as_deref()
-            .is_some_and(|etag| if_match == "*" || list_matches(if_match, etag));
+        let matched = current.is_some_and(|etag| if_match == "*" || list_matches(if_match, etag));
         if !matched {
             return Err(AppError::PreconditionFailed(
                 "If-Match does not match the current file".into(),
@@ -562,9 +578,8 @@ pub(crate) fn check_preconditions(
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
     {
-        let matched = current
-            .as_deref()
-            .is_some_and(|etag| if_none_match == "*" || list_matches(if_none_match, etag));
+        let matched =
+            current.is_some_and(|etag| if_none_match == "*" || list_matches(if_none_match, etag));
         if matched {
             return Err(AppError::PreconditionFailed(
                 "If-None-Match matches the current file".into(),
@@ -631,7 +646,7 @@ pub(crate) async fn remove_path(
     let metadata = tokio::fs::metadata(&resolved)
         .await
         .map_err(|_| AppError::NotFound("Path not found".into()))?;
-    check_preconditions(headers, Some(&metadata))?;
+    check_preconditions_for(headers, &resolved, Some(&metadata))?;
     let is_dir = metadata.is_dir();
 
     let message = if permanent {
@@ -762,7 +777,7 @@ pub(crate) async fn rename_path(
     let metadata = tokio::fs::symlink_metadata(&from)
         .await
         .map_err(|_| AppError::NotFound("Path not found".into()))?;
-    check_preconditions(headers, Some(&metadata))?;
+    check_preconditions_for(headers, &from, Some(&metadata))?;
 
     // Moving something into the private folder counts against the quota.
     if caller.quota_bytes.is_some() {
@@ -772,7 +787,7 @@ pub(crate) async fn rename_path(
                 .await
                 .map_err(|e| AppError::Internal(format!("quota task failed: {e}")))?
         } else {
-            metadata.len()
+            crate::services::crypto::plaintext_len(&from, &metadata).unwrap_or(metadata.len())
         };
         // A resolved source outside the shared folder is in the private one.
         if old_rel.starts_with(access::SHARED_DIR) {

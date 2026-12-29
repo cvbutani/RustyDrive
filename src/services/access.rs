@@ -339,7 +339,11 @@ pub(crate) fn folder_size(folder: &Path) -> u64 {
             }
             match entry.metadata() {
                 Ok(metadata) if metadata.is_dir() => stack.push(entry.path()),
-                Ok(metadata) if metadata.is_file() => total += metadata.len(),
+                Ok(metadata) if metadata.is_file() => {
+                    total +=
+                        crate::services::crypto::plaintext_len_blocking(&entry.path(), &metadata)
+                            .unwrap_or(metadata.len());
+                }
                 _ => {}
             }
         }

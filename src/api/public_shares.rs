@@ -282,7 +282,11 @@ pub(crate) async fn describe(
     let size = if share.is_dir {
         None
     } else {
-        Some(tokio::fs::metadata(&opened.path).await?.len())
+        let metadata = tokio::fs::metadata(&opened.path).await?;
+        Some(crate::services::crypto::plaintext_len(
+            &opened.path,
+            &metadata,
+        )?)
     };
     Ok(Json(PublicShare {
         password_required: false,
@@ -399,10 +403,19 @@ pub(crate) async fn list_files(
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_secs() as i64);
+        let is_dir = metadata.is_dir();
+        let size = if is_dir {
+            0
+        } else if metadata.is_file() {
+            crate::services::crypto::plaintext_len(&entry.path(), &metadata)
+                .unwrap_or(metadata.len())
+        } else {
+            metadata.len()
+        };
         items.push(PublicItem {
             name,
-            is_dir: metadata.is_dir(),
-            size: if metadata.is_dir() { 0 } else { metadata.len() },
+            is_dir,
+            size,
             modified,
         });
     }
@@ -495,7 +508,9 @@ pub(crate) async fn download(
             }
         }
         let inline = !limited && query.inline.unwrap_or(false) && is_previewable(&path);
-        let response = crate::api::download::stream_file_response(path, &headers, inline).await?;
+        let response =
+            crate::api::download::stream_file_response(&state.crypto, path, &headers, inline)
+                .await?;
         if !is_head && response.status().is_success() {
             let key = (token_repo::hash_token(&token), opened.share.id, {
                 format!("{}\0{inline}\0{rel}", client_key(&state, &headers, peer))
