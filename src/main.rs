@@ -135,6 +135,7 @@ async fn run() -> anyhow::Result<()> {
 
     let jwt_secret = db::get_or_create_jwt_secret(&pool).await?;
     let media_secret = db::get_or_create_media_secret(&pool).await?;
+    let crypto = rustydrive::services::crypto::StorageCrypto::initialize(&pool, &config).await?;
 
     // Avoid per-request syscalls.
     let canonical_root = Arc::new(
@@ -230,6 +231,7 @@ async fn run() -> anyhow::Result<()> {
     let state = AppState {
         db: pool,
         config: config.clone(),
+        crypto,
         setup_guard,
         jwt_secret: jwt_secret.into(),
         media_secret: Arc::new(std::sync::RwLock::new(Arc::from(

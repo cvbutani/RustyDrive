@@ -140,6 +140,16 @@ impl From<crate::services::transcoder::TranscodeError> for AppError {
     }
 }
 
+impl From<crate::services::crypto::CryptoError> for AppError {
+    fn from(err: crate::services::crypto::CryptoError) -> Self {
+        use crate::services::crypto::CryptoError;
+        match err {
+            CryptoError::Io(e) => Self::Io(e),
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
 impl From<crate::services::thumbnail::ThumbnailError> for AppError {
     fn from(err: crate::services::thumbnail::ThumbnailError) -> Self {
         use crate::services::thumbnail::ThumbnailError;
