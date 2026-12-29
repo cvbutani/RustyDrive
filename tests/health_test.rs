@@ -17,4 +17,6 @@ async fn health_check_returns_ok() {
 
     let body: serde_json::Value = resp.json().await.expect("Failed to parse health response");
     assert_eq!(body["status"], "ok");
+    assert_eq!(body["db"], "connected");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 }

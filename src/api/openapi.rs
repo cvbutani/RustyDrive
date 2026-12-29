@@ -142,6 +142,7 @@ impl Modify for SecurityAddon {
     ),
     components(schemas(
         ErrorBody,
+        health::HealthResponse,
         backups::BackupList,
         crate::services::backup::Snapshot,
         setup::SetupStatusResponse,
