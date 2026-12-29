@@ -75,7 +75,9 @@ fn walk_tree(root: &Path, visible_only: bool) -> TreeStats {
                 stack.push(entry.path());
             } else if metadata.is_file() {
                 stats.files += 1;
-                stats.bytes += metadata.len();
+                stats.bytes +=
+                    crate::services::crypto::plaintext_len_blocking(&entry.path(), &metadata)
+                        .unwrap_or(metadata.len());
             }
         }
     }

@@ -101,13 +101,24 @@ pub(crate) fn relative_path_string(path: &Path) -> String {
 /// Downloads and writes use the same value so an If-Match from a download or
 /// file-info response works on the next save.
 pub(crate) fn etag(metadata: &std::fs::Metadata) -> String {
+    etag_from_size(metadata.len(), metadata)
+}
+
+/// Like [`etag`], but hashes the plaintext size so encrypted files and
+/// plaintext files with the same content length produce comparable validators.
+pub(crate) fn etag_for(path: &Path, metadata: &std::fs::Metadata) -> String {
+    let size = crate::services::crypto::plaintext_len(path, metadata).unwrap_or(metadata.len());
+    etag_from_size(size, metadata)
+}
+
+fn etag_from_size(size: u64, metadata: &std::fs::Metadata) -> String {
     let modified = metadata
         .modified()
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&size.to_le_bytes());
     hasher.update(&modified.as_nanos().to_le_bytes());
     format!("\"{}\"", &hasher.finalize().to_hex()[..32])
 }
@@ -142,7 +153,13 @@ impl FileEntry {
         metadata: &std::fs::Metadata,
     ) -> Self {
         let is_dir = metadata.is_dir();
-        let size = if is_dir { 0 } else { metadata.len() };
+        let size = if is_dir {
+            0
+        } else if metadata.is_file() {
+            crate::services::crypto::plaintext_len(entry_path, metadata).unwrap_or(metadata.len())
+        } else {
+            metadata.len()
+        };
 
         let modified: DateTime<Utc> = metadata
             .modified()
@@ -329,20 +346,28 @@ pub(crate) async fn file_info(
     ))
 }
 
-pub(crate) async fn read_text_content(file_path: &Path) -> Result<String, AppError> {
+pub(crate) async fn read_text_content(
+    file_path: &Path,
+    crypto: &crate::services::crypto::StorageCrypto,
+) -> Result<String, AppError> {
     const MAX_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
 
     let metadata = tokio::fs::metadata(file_path)
         .await
         .map_err(|_| AppError::NotFound("File not found".into()))?;
 
-    if metadata.len() > MAX_SIZE {
+    let plaintext_len = crate::services::crypto::plaintext_len(file_path, &metadata)?;
+    if plaintext_len > MAX_SIZE {
         return Err(AppError::BadRequest(
             "File exceeds 5 MB text preview limit".into(),
         ));
     }
 
-    let bytes = tokio::fs::read(file_path).await.map_err(AppError::Io)?;
+    use tokio::io::AsyncReadExt;
+    let mut reader =
+        crate::services::crypto::open_decrypted_stream(crypto, file_path, None).await?;
+    let mut bytes = Vec::with_capacity(plaintext_len as usize);
+    reader.read_to_end(&mut bytes).await.map_err(AppError::Io)?;
 
     String::from_utf8(bytes)
         .map_err(|_| AppError::BadRequest("File appears to be binary, not text".into()))
@@ -352,6 +377,7 @@ pub(crate) async fn write_file(
     canonical_root: &Path,
     file_path: &Path,
     content: &[u8],
+    crypto: &crate::services::crypto::StorageCrypto,
 ) -> Result<(), AppError> {
     let parent = file_path
         .parent()
@@ -367,12 +393,39 @@ pub(crate) async fn write_file(
     let tmp_name = format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4().as_hyphenated());
     let tmp_path = parent.join(tmp_name);
 
-    {
+    if crypto.enabled() {
+        let master_key = crypto
+            .master_key()
+            .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?
+            .clone();
+        // Establish the replacement file (and its Unix mode) before writing.
+        create_replacement(&tmp_path, file_path).await?;
+        let write_path = tmp_path.clone();
+        let data = content.to_vec();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut writer =
+                crate::services::crypto::EncryptedFileWriter::create(&write_path, &master_key)?;
+            writer.write_all(&data)?;
+            writer.finish()
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("encryption task failed: {e}")))?;
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.into());
+        }
+    } else {
         use tokio::io::AsyncWriteExt;
 
         let mut file = create_replacement(&tmp_path, file_path).await?;
-        file.write_all(content).await.map_err(AppError::Io)?;
-        file.sync_data().await.map_err(AppError::Io)?;
+        if let Err(e) = file.write_all(content).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(AppError::Io(e));
+        }
+        if let Err(e) = file.sync_data().await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(AppError::Io(e));
+        }
     }
 
     tokio::fs::rename(&tmp_path, file_path).await.map_err(|e| {
@@ -782,7 +835,14 @@ mod tests {
         let (_dir, root) = temp_root();
         let target = root.join("file.txt");
         // Passing the root itself as a file path makes its parent escape root.
-        let err = write_file(&root, &root, b"payload").await.unwrap_err();
+        let err = write_file(
+            &root,
+            &root,
+            b"payload",
+            &crate::services::crypto::StorageCrypto::disabled(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)));
         assert!(!target.exists());
     }

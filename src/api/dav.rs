@@ -622,7 +622,8 @@ async fn get(ctx: &Ctx) -> Reply {
             headers.remove(header::RANGE);
         }
     }
-    let mut response = download::stream_file_response(item.path, &headers, false).await?;
+    let mut response =
+        download::stream_file_response(&ctx.dav.state.crypto, item.path, &headers, false).await?;
     // A stored page must never run on the app's origin.
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
