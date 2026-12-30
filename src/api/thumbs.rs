@@ -64,17 +64,21 @@ pub(crate) async fn thumbnail(
 
     let thumb_path = state.thumb_worker.get_or_generate(&resolved, size).await?;
 
-    let file = tokio::fs::File::open(&thumb_path)
+    let meta = tokio::fs::metadata(&thumb_path)
         .await
         .map_err(AppError::Io)?;
-    let meta = file.metadata().await.map_err(AppError::Io)?;
-    let stream = ReaderStream::new(file);
+    let plaintext_len = crate::services::crypto::plaintext_len(&thumb_path, &meta)?;
+    let reader = state
+        .crypto
+        .open_decrypted_stream(&thumb_path, None)
+        .await?;
+    let stream = ReaderStream::new(reader);
     let body = Body::from_stream(stream);
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CONTENT_LENGTH, meta.len())
+        .header(header::CONTENT_LENGTH, plaintext_len)
         .header(header::CACHE_CONTROL, THUMB_CACHE_CONTROL)
         // The same path is another file for another user of this browser.
         .header(header::VARY, "Cookie, Authorization")

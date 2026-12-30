@@ -430,7 +430,7 @@ async fn spawn_with_max_file_bytes(max_file_bytes: u64) -> TestApp {
     let state = AppState {
         db: pool.clone(),
         config: Arc::new(config),
-        crypto,
+        crypto: crypto.clone(),
         setup_guard: Arc::new(SetupGuard::from_deadline(deadline)),
         jwt_secret: jwt_secret.into(),
         media_secret: Arc::new(std::sync::RwLock::new(Arc::from(
@@ -449,12 +449,14 @@ async fn spawn_with_max_file_bytes(max_file_bytes: u64) -> TestApp {
             1,
             cache_dir.join("thumbs"),
             512,
-        ),
+        )
+        .with_crypto(crypto.clone()),
         transcoder: rustydrive::services::transcoder::HlsTranscoder::new(
             cache_dir.join("hls"),
             1,
             10,
-        ),
+        )
+        .with_crypto(crypto.clone()),
         hls_sources: moka::future::Cache::builder().max_capacity(1).build(),
         search_indexer: search_indexer.clone(),
         api_limiter: limiter(),

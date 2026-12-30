@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
+use crate::services::crypto::{self, EncryptedFileWriter, MasterKey, StorageCrypto};
 use crate::services::transcoder::{ffmpeg_path, INPUT_RESTRICTIONS};
 
 const HASH_PREFIX_LEN: usize = 24;
@@ -34,6 +35,7 @@ pub struct ThumbWorker {
     semaphore: Arc<Semaphore>,
     cache_dir: Arc<PathBuf>,
     max_dimension: u32,
+    crypto: Option<Arc<StorageCrypto>>,
 }
 
 impl ThumbWorker {
@@ -42,7 +44,29 @@ impl ThumbWorker {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             cache_dir: Arc::new(cache_dir),
             max_dimension,
+            crypto: None,
         }
+    }
+
+    /// Supplies the encryption context used to decrypt sources and encrypt
+    /// cached thumbnails.
+    pub fn with_crypto(mut self, crypto: Arc<StorageCrypto>) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    fn read_key(&self) -> Option<MasterKey> {
+        self.crypto.as_ref().and_then(|c| c.master_key().cloned())
+    }
+
+    fn output_key(&self) -> Option<MasterKey> {
+        self.crypto.as_ref().and_then(|c| {
+            if c.enabled() {
+                c.master_key().cloned()
+            } else {
+                None
+            }
+        })
     }
 
     /// Returns the cache directory path (for cleanup tasks).
@@ -98,23 +122,63 @@ impl ThumbnailGenerator for ThumbWorker {
         }
 
         if is_video(source) {
-            let jpeg = tokio::time::timeout(VIDEO_TIMEOUT, grab_video_frame(source, max_dim))
-                .await
-                .map_err(|_| ThumbnailError::GenerationFailed)??;
+            let read_key = self.read_key();
+            let source = source.to_path_buf();
+            let jpeg = tokio::time::timeout(VIDEO_TIMEOUT, async move {
+                if crypto::is_encrypted_file(&source).unwrap_or(false) {
+                    let key = read_key.ok_or(ThumbnailError::GenerationFailed)?;
+                    let src = source.clone();
+                    // Decrypt into a private 0700 temp dir; both are removed
+                    // as soon as the async block returns (or is cancelled).
+                    let (dir, input) = tokio::task::spawn_blocking(
+                        move || -> Result<(crypto::TempDirGuard, PathBuf), ThumbnailError> {
+                            let dir = crypto::TempDirGuard::new("rustydrive_thumb_")
+                                .map_err(|_| ThumbnailError::GenerationFailed)?;
+                            let input = crypto::decrypt_file_to_temp(
+                                Some(&key),
+                                &src,
+                                dir.path(),
+                                "source",
+                            )
+                            .map_err(|_| ThumbnailError::GenerationFailed)?;
+                            Ok((dir, input))
+                        },
+                    )
+                    .await
+                    .map_err(|_| ThumbnailError::GenerationFailed)??;
+                    let result = grab_video_frame(&input, max_dim).await;
+                    drop(dir);
+                    result
+                } else {
+                    grab_video_frame(&source, max_dim).await
+                }
+            })
+            .await
+            .map_err(|_| ThumbnailError::GenerationFailed)??;
             let out_path = cached_path.clone();
-            tokio::task::spawn_blocking(move || write_thumbnail(&out_path, &jpeg))
-                .await
-                .map_err(|_| ThumbnailError::GenerationFailed)??;
+            let write_key = self.output_key();
+            tokio::task::spawn_blocking(move || {
+                write_thumbnail(&out_path, &jpeg, write_key.as_ref())
+            })
+            .await
+            .map_err(|_| ThumbnailError::GenerationFailed)??;
             return Ok(cached_path);
         }
 
         let source = source.to_path_buf();
         let out_path = cached_path.clone();
+        let read_key = self.read_key();
+        let write_key = self.output_key();
 
         tokio::task::spawn_blocking(move || -> Result<(), ThumbnailError> {
-            validate_png_palette(&source)?;
+            let mut bytes = Vec::new();
+            let mut reader = crypto::open_decrypted_reader(read_key.as_ref(), &source)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            std::io::Read::read_to_end(&mut reader, &mut bytes)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            validate_png_palette(&bytes)?;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                generate_image_thumbnail(&source, &out_path, max_dim)
+                generate_image_thumbnail(&bytes, &out_path, max_dim, write_key.as_ref())
             }));
             match result {
                 Ok(r) => r,
@@ -130,18 +194,19 @@ impl ThumbnailGenerator for ThumbWorker {
 
 /// Rejects PNG palettes whose PLTE length is not a multiple of three before
 /// the image decoder expands them.
-fn validate_png_palette(source: &Path) -> Result<(), ThumbnailError> {
+fn validate_png_palette(bytes: &[u8]) -> Result<(), ThumbnailError> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(source).map_err(|_| ThumbnailError::GenerationFailed)?;
+    let mut cursor = std::io::Cursor::new(bytes);
     let mut sig = [0u8; 8];
-    file.read_exact(&mut sig)
+    cursor
+        .read_exact(&mut sig)
         .map_err(|_| ThumbnailError::GenerationFailed)?;
     if sig != [137, 80, 78, 71, 13, 10, 26, 10] {
         return Ok(());
     }
     loop {
         let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
+        if cursor.read_exact(&mut hdr).is_err() {
             return Ok(());
         }
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -152,23 +217,24 @@ fn validate_png_palette(source: &Path) -> Result<(), ThumbnailError> {
         if ctype == b"IEND" {
             return Ok(());
         }
-        file.seek(SeekFrom::Current(i64::from(len) + 4))
+        cursor
+            .seek(SeekFrom::Current(i64::from(len) + 4))
             .map_err(|_| ThumbnailError::GenerationFailed)?;
     }
 }
 
 fn generate_image_thumbnail(
-    source: &Path,
+    source: &[u8],
     output: &Path,
     max_dim: u32,
+    output_key: Option<&MasterKey>,
 ) -> Result<(), ThumbnailError> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
     limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
 
-    let mut reader = image::ImageReader::open(source)
-        .map_err(|_| ThumbnailError::GenerationFailed)?
+    let mut reader = image::ImageReader::new(Cursor::new(source))
         .with_guessed_format()
         .map_err(|_| ThumbnailError::GenerationFailed)?;
     reader.limits(limits);
@@ -183,10 +249,14 @@ fn generate_image_thumbnail(
         .write_to(&mut buf, image::ImageFormat::Jpeg)
         .map_err(|_| ThumbnailError::GenerationFailed)?;
 
-    write_thumbnail(output, &buf.into_inner())
+    write_thumbnail(output, &buf.into_inner(), output_key)
 }
 
-fn write_thumbnail(output: &Path, jpeg: &[u8]) -> Result<(), ThumbnailError> {
+fn write_thumbnail(
+    output: &Path,
+    jpeg: &[u8],
+    output_key: Option<&MasterKey>,
+) -> Result<(), ThumbnailError> {
     let parent = output.parent().ok_or(ThumbnailError::GenerationFailed)?;
     std::fs::create_dir_all(parent).ok();
     #[cfg(unix)]
@@ -200,7 +270,6 @@ fn write_thumbnail(output: &Path, jpeg: &[u8]) -> Result<(), ThumbnailError> {
     let tmp_name = format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4().as_hyphenated());
     let tmp_path = parent.join(tmp_name);
     {
-        use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -208,12 +277,44 @@ fn write_thumbnail(output: &Path, jpeg: &[u8]) -> Result<(), ThumbnailError> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|_| ThumbnailError::GenerationFailed)?;
-        file.write_all(jpeg)
-            .map_err(|_| ThumbnailError::GenerationFailed)?;
-        file.sync_all().ok();
+        drop(
+            opts.open(&tmp_path)
+                .map_err(|_| ThumbnailError::GenerationFailed)?,
+        );
+    }
+    let written = if let Some(key) = output_key {
+        (|| -> Result<(), ThumbnailError> {
+            let mut writer = EncryptedFileWriter::create(&tmp_path, key)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            writer
+                .write_all(jpeg)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            writer
+                .finish()
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            file.sync_all().ok();
+            Ok(())
+        })()
+    } else {
+        use std::io::Write;
+        (|| -> Result<(), ThumbnailError> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            file.write_all(jpeg)
+                .map_err(|_| ThumbnailError::GenerationFailed)?;
+            file.sync_all().ok();
+            Ok(())
+        })()
+    };
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
     if std::fs::rename(&tmp_path, output).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -378,16 +479,13 @@ mod tests {
 
     #[test]
     fn validate_png_palette_rejects_malformed_plte() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bad.png");
         let mut bytes = vec![137, 80, 78, 71, 13, 10, 26, 10];
         bytes.extend_from_slice(&4u32.to_be_bytes());
         bytes.extend_from_slice(b"PLTE");
         bytes.extend_from_slice(&[0, 0, 0, 0]);
         bytes.extend_from_slice(&0u32.to_be_bytes());
-        std::fs::write(&path, bytes).unwrap();
         assert!(matches!(
-            validate_png_palette(&path),
+            validate_png_palette(&bytes),
             Err(ThumbnailError::GenerationFailed)
         ));
     }

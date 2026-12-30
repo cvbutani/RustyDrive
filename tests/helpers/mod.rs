@@ -126,11 +126,13 @@ impl TestApp {
         let thumb_cache_dir = data_dir.path().join("cache").join("thumbs");
         std::fs::create_dir_all(&thumb_cache_dir).expect("Failed to create thumb cache dir");
         let thumb_worker =
-            rustydrive::services::thumbnail::ThumbWorker::new(2, thumb_cache_dir, 512);
+            rustydrive::services::thumbnail::ThumbWorker::new(2, thumb_cache_dir, 512)
+                .with_crypto(crypto.clone());
 
         let hls_dir = data_dir.path().join("cache").join("hls");
         std::fs::create_dir_all(&hls_dir).expect("Failed to create HLS cache dir");
-        let transcoder = rustydrive::services::transcoder::HlsTranscoder::new(hls_dir, 2, 10);
+        let transcoder = rustydrive::services::transcoder::HlsTranscoder::new(hls_dir, 2, 10)
+            .with_crypto(crypto.clone());
         let hls_sources = moka::future::Cache::builder()
             .max_capacity(100)
             .time_to_idle(std::time::Duration::from_secs(300))

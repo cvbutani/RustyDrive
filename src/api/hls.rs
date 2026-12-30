@@ -252,11 +252,15 @@ pub(crate) async fn segment(
         .segment(&source_path.path, &source_key, segment_index)
         .await?;
 
-    let file = tokio::fs::File::open(&segment_path)
+    let meta = tokio::fs::metadata(&segment_path)
         .await
         .map_err(AppError::Io)?;
-    let meta = file.metadata().await.map_err(AppError::Io)?;
-    let stream = ReaderStream::new(file);
+    let plaintext_len = crate::services::crypto::plaintext_len(&segment_path, &meta)?;
+    let reader = state
+        .crypto
+        .open_decrypted_stream(&segment_path, None)
+        .await?;
+    let stream = ReaderStream::new(reader);
     let body = Body::from_stream(stream);
     let cache_control =
         segment_cache_control(auth, signed_exp, crate::services::media_sign::now_unix());
@@ -264,7 +268,7 @@ pub(crate) async fn segment(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp2t")
-        .header(header::CONTENT_LENGTH, meta.len())
+        .header(header::CONTENT_LENGTH, plaintext_len)
         .header(header::CACHE_CONTROL, cache_control)
         .body(body)?)
 }

@@ -4,7 +4,7 @@
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -1150,6 +1150,59 @@ async fn produce_encrypted(
         idx += 1;
     }
     Ok(())
+}
+
+/// Private (0700) temporary directory removed on drop. Used for ephemeral
+/// plaintext inputs and outputs handed to external tools such as ffmpeg.
+pub struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub fn new(prefix: &str) -> std::io::Result<Self> {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4().as_hyphenated()));
+        std::fs::create_dir(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Streams the plaintext of `source` (decrypted when `RFENC1`, passthrough
+/// otherwise) into `dest_dir/file_name` with owner-only permissions.
+pub fn decrypt_file_to_temp(
+    master_key: Option<&MasterKey>,
+    source: &Path,
+    dest_dir: &Path,
+    file_name: &str,
+) -> Result<PathBuf, CryptoError> {
+    let dest = dest_dir.join(file_name);
+    let mut reader = open_decrypted_reader(master_key, source)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&dest)?;
+    std::io::copy(&mut reader, &mut file)?;
+    file.sync_all()?;
+    Ok(dest)
 }
 
 /// Synchronous decrypted file reader, for `spawn_blocking` callers such as
