@@ -1397,6 +1397,7 @@ async fn replace_target(
         target,
         &version_rel,
         None,
+        &state.crypto,
     )
     .await?;
 

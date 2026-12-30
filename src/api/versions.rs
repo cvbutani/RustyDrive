@@ -91,10 +91,13 @@ pub(crate) async fn download_version(
     let entry = find_visible(&state, &caller, id).await?;
 
     let payload = versions::versions_dir(&state.config.data_dir).join(&entry.content_hash);
-    let file = tokio::fs::File::open(&payload)
+    let metadata = tokio::fs::metadata(&payload)
         .await
         .map_err(|_| AppError::NotFound("Version payload is missing".into()))?;
-    let metadata = file.metadata().await.map_err(AppError::Io)?;
+    let plaintext_len = crate::services::crypto::plaintext_len(&payload, &metadata)?;
+    let reader = crate::services::crypto::open_decrypted_stream(&state.crypto, &payload, None)
+        .await
+        .map_err(|_| AppError::NotFound("Version payload is missing".into()))?;
 
     let mime = mime_guess::from_path(&entry.path).first_or_octet_stream();
     let filename = std::path::Path::new(&entry.path)
@@ -105,7 +108,7 @@ pub(crate) async fn download_version(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime.to_string())
-        .header(header::CONTENT_LENGTH, metadata.len())
+        .header(header::CONTENT_LENGTH, plaintext_len)
         .header(
             header::CONTENT_DISPOSITION,
             crate::api::download::content_disposition(&filename, false),
@@ -113,7 +116,7 @@ pub(crate) async fn download_version(
         .header(header::CACHE_CONTROL, "no-store")
         .header("Content-Security-Policy", "script-src 'none';")
         .header("X-Content-Type-Options", "nosniff")
-        .body(Body::from_stream(ReaderStream::new(file)))?)
+        .body(Body::from_stream(ReaderStream::new(reader)))?)
 }
 
 #[utoipa::path(
@@ -135,11 +138,16 @@ pub(crate) async fn restore_version(
 ) -> Result<Json<RestoreVersionResponse>, AppError> {
     let entry = find_visible(&state, &caller, id).await?;
     if caller.quota_bytes.is_some() {
-        let current = tokio::fs::metadata(state.canonical_root.join(&entry.path))
-            .await
-            .map_or(0, |m| m.len());
+        let current_path = state.canonical_root.join(&entry.path);
+        let current = match tokio::fs::metadata(&current_path).await {
+            Ok(m) => crate::services::crypto::plaintext_len(&current_path, &m).unwrap_or(m.len()),
+            Err(_) => 0,
+        };
         let payload = versions::versions_dir(&state.config.data_dir).join(&entry.content_hash);
-        let restored = tokio::fs::metadata(payload).await.map_or(0, |m| m.len());
+        let restored = match tokio::fs::metadata(&payload).await {
+            Ok(m) => crate::services::crypto::plaintext_len(&payload, &m).unwrap_or(m.len()),
+            Err(_) => 0,
+        };
         caller
             .check_quota(
                 &state.canonical_root,
@@ -154,6 +162,7 @@ pub(crate) async fn restore_version(
         &state.canonical_root,
         id,
         &state.blocked_extensions,
+        &state.crypto,
     )
     .await?;
 

@@ -57,7 +57,10 @@ pub async fn move_to_trash(
     let size_bytes = if is_dir {
         None
     } else {
-        Some(metadata.len() as i64)
+        Some(
+            crate::services::crypto::plaintext_len(resolved, &metadata).unwrap_or(metadata.len())
+                as i64,
+        )
     };
 
     let basename = resolved
