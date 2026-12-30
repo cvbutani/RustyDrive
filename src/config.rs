@@ -11,6 +11,32 @@ pub enum CliCommand {
         /// Path of a snapshot, or its name in <data_dir>/backups
         snapshot: String,
     },
+    /// Manage at-rest encryption (run with the server stopped).
+    Encryption {
+        #[command(subcommand)]
+        action: EncryptionCommand,
+    },
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum EncryptionCommand {
+    /// Report encrypted vs plaintext files and sizes.
+    Status,
+    /// Encrypt or decrypt existing stored files.
+    Migrate {
+        /// Direction: "encrypt" or "decrypt".
+        #[arg(long)]
+        mode: String,
+    },
+    /// Re-wrap per-file DEKs under a new master key without re-encrypting payloads.
+    RotateKey {
+        /// Current master key (64 hex or 44 base64 chars). Defaults to the configured key.
+        #[arg(long)]
+        old_key: Option<String>,
+        /// New master key (64 hex or 44 base64 chars).
+        #[arg(long)]
+        new_key: String,
+    },
 }
 
 #[derive(Debug, Parser)]

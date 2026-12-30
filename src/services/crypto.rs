@@ -853,7 +853,10 @@ impl StorageCrypto {
             Some(stored) => {
                 if stored.as_slice() != token {
                     anyhow::bail!(
-                        "encryption key does not match the key this data directory was initialized with (encryption_kek_check mismatch)"
+                        "encryption key does not match the key this data directory was initialized with (encryption_kek_check mismatch). \
+                         If you restored a database snapshot taken before `rustydrive encryption rotate-key`, \
+                         the snapshot carries an old encryption_kek_check token: restore a snapshot taken after the rotation, \
+                         or re-run rotate-key from the snapshot's key to the current key."
                     );
                 }
             }

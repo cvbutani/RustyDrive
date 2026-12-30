@@ -6,6 +6,7 @@ pub mod backup;
 pub mod cache;
 pub mod change_log;
 pub mod crypto;
+pub mod encryption_cli;
 pub mod extract;
 pub mod file_ops;
 pub mod media_sign;

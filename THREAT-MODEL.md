@@ -12,6 +12,60 @@ Deployment is typically a single container/binary behind a reverse proxy, on a N
 address is `0.0.0.0:8080` (assumed reachable by the owner over LAN or the internet behind TLS).
 Tests (`tests/`), fixtures, `tmp-data/`, `test-data/` and `tmp-debug-tokens/` do not ship.
 
+## At-rest encryption (SSE)
+Optional server-side encryption (`encryption_enabled`, `encryption_key` /
+`encryption_key_file`) protects stored payloads against an attacker who obtains
+the data directory, backups, or cache files without the operator's master key.
+
+- **Format:** `RFENC1` 112-byte fixed header (`Magic`, `Version`, `Cipher`,
+  `ChunkSize=65536`, `Flags`, random 16-byte `FileId`, `PlaintextSize`,
+  wrapped-DEK nonce and wrapped DEK) followed by 64 KiB plaintext chunks
+  encrypted with `XChaCha20-Poly1305`. Per-file 256-bit DEKs are wrapped by the
+  operator KEK; the wrapping authenticates header bytes `0..40` as AAD, and each
+  chunk uses deterministic nonce `(chunk_index, is_last)` and AAD
+  `(file_id, chunk_index, is_last)`. Exact file length is validated on
+  open/decrypt (`112 + plaintext_size + num_chunks * 16`), rejecting
+  truncation, trailing bytes, reordering and cross-file splicing.
+- **Key separation:** the KEK comes from environment/CLI/key file outside
+  `rustyfile.db`; a leaked database or DB backup alone cannot unwrap DEKs. A
+  BLAKE3 keyed verification token (`encryption_kek_check`) is stored in the
+  `settings` table so a wrong key fails startup fast. Startup refuses when both
+  `encryption_key` and `encryption_key_file` are set, or when encryption is
+  enabled without either.
+- **Scope:** file payloads under `root` (including `.rustyfile_users/` and the
+  shared folder), version blobs, trash, TUS staging (encrypted chunks plus an
+  encrypted partial-tail file), thumbnails, and HLS segments. Hybrid reads keep
+  pre-existing plaintext files readable while encryption is enabled.
+- **Metadata boundary:** `rustyfile.db` is not encrypted. Filenames, paths,
+  tags, comments, activity logs, change journal entries, trash/version metadata
+  and the FTS5 `content_fts`/`files_fts` search index (including indexed text
+  snippets and extracted/OCR text) remain readable from the database alone.
+  Encryption does not hide that metadata unless SQLCipher or similar is adopted
+  separately.
+- **Ephemeral plaintext:** external tools (`ffmpeg`/`ffprobe`, `tesseract`,
+  `pdftoppm`, `pdf-extract` child worker) cannot read `RFENC1`. Encrypted
+  inputs/outputs are copied or staged in private `0700` temp directories with
+  `0600` files and removed by RAII drop guards on success, error, timeout or
+  task cancellation; archive extraction decrypts encrypted archive sources to
+  a short-lived `0600` temp file. A crash may leave such temp files behind in
+  the OS temp directory, where they are readable only by the service user.
+- **Key rotation and restore:** `rustyfile encryption rotate-key` reads only
+  the 112-byte header of each encrypted file, unwraps the DEK with the old key
+  (AAD = header bytes `0..40`), re-wraps it with the new key using a fresh
+  24-byte nonce (same AAD), and updates `encryption_kek_check`; payloads are
+  not re-encrypted. `rustyfile restore` replacing the database with a snapshot
+  taken before a rotation leaves the old `encryption_kek_check` token in place,
+  so the server fails fast on the next start with a mismatch error. Restore a
+  snapshot taken after the rotation, or run `rotate-key` again from the
+  snapshot's key to the current key. Back up the current master key separately
+  from both the data directory and its database snapshots.
+- **Migration:** `rustyfile encryption migrate --mode encrypt|decrypt` rewrites
+  existing stored files atomically (temp file, fsync, rename) while preserving
+  plaintext sizes, plaintext BLAKE3 hashes (so content-addressed versions and
+  search rows stay valid), mtimes and Unix permissions; derived thumbnail/HLS
+  caches are cleared and regenerated on demand. It is idempotent and skips
+  files already in the target state.
+
 ## Principals
 - P1 Unauthenticated network client: anyone who can reach the HTTP port. Controls: all request paths, methods, headers, query strings, bodies, Origin/Host/X-Forwarded-For headers, the first-run setup and login requests, and any content of files served to them (none by default). Trusted for: nothing.
 - P2 Authenticated API-token holder: a mobile/third-party client holding an `rf_` personal API token. Controls: file browse/read/write/delete/upload/archive/search requests and path/query/body parameters. Trusted for: file operations only; by design cannot mint tokens, change the password, or manage 2FA.
@@ -21,7 +75,7 @@ Tests (`tests/`), fixtures, `tmp-data/`, `test-data/` and `tmp-debug-tokens/` do
 
 ## Assets
 - A1 Owner account and session: full control of the file root, settings, API tokens and 2FA; account takeover is the worst outcome.
-- A2 Stored files and derivatives: contents, filenames, trash, versions, search index and metadata of the served root.
+- A2 Stored files and derivatives: contents, filenames, trash, versions, search index and metadata of the served root. Payloads may be `RFENC1`-encrypted at rest; the SQLite database metadata, FTS5 snippets, search index and derived cache keys remain plaintext as described in "At-rest encryption (SSE)".
 - A3 Host filesystem outside the configured root: the process usually runs with the container/host user's privileges; escaping the root exposes arbitrary host files and secrets (DB, JWT secret, config).
 - A4 Auth material: JWT secret, password/2FA state, API-token hashes, media signing secret.
 - A5 Availability of the single-owner service (CPU/memory/disk from parsing, transcoding, extraction, search, rate-limit bypass).
@@ -88,9 +142,9 @@ Tests (`tests/`), fixtures, `tmp-data/`, `test-data/` and `tmp-debug-tokens/` do
 - sinks: DOM rendering of server-provided strings, `dangerouslySetInnerHTML` if any, blob/file previews, fetch calls
 
 ### S5 Startup, configuration and deployment
-- paths: `src/main.rs`, `src/config.rs`, `src/state.rs`, `src/lib.rs`, `src/error.rs`, `Dockerfile`, `Dockerfile.release`, `docker-compose.yml`, `config.toml.example`, `.github/workflows/**`, `migrations/**`, `build.rs`
+- paths: `src/main.rs`, `src/config.rs`, `src/state.rs`, `src/lib.rs`, `src/error.rs`, `src/services/crypto.rs`, `src/services/encryption_cli.rs`, `Dockerfile`, `Dockerfile.release`, `docker-compose.yml`, `config.toml.example`, `.github/workflows/**`, `migrations/**`, `build.rs`
 - reached by: P4
-- input: CLI flags, `RUSTYDRIVE_*` env vars (`RUSTYFILE_*` as a fallback), `config.toml`, container/build configuration, database migrations
+- input: CLI flags (including offline `encryption status|migrate|rotate-key`), `RUSTYDRIVE_*` env vars (`RUSTYFILE_*` as a fallback), `config.toml`, container/build configuration, database migrations
 - invariants:
   - I14 Layered configuration precedence is CLI > env > config file > defaults. Enforced: `src/config.rs` Figment loading.
   - I15 JWT signing secret and database live in the operator-controlled data directory with restrictive handling. Enforced: `src/state.rs` and `src/main.rs` initialization.

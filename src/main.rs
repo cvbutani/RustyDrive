@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use rustydrive::api;
-use rustydrive::config::{self, AppConfig, CliCommand};
+use rustydrive::config::{self, AppConfig, CliCommand, EncryptionCommand};
 use rustydrive::db;
 use rustydrive::services::backup;
 use rustydrive::services::search_index::SearchIndex;
@@ -89,8 +89,12 @@ async fn run() -> anyhow::Result<()> {
     let (config, command) = AppConfig::load()?;
     init_logging(&config);
 
-    if let Some(CliCommand::Restore { snapshot }) = command {
-        return restore(&config, &snapshot);
+    match command {
+        Some(CliCommand::Restore { snapshot }) => return restore(&config, &snapshot),
+        Some(CliCommand::Encryption { action }) => {
+            return encryption_command(&config, action);
+        }
+        None => {}
     }
 
     tracing::info!("Starting RustyDrive v{}", env!("CARGO_PKG_VERSION"));
@@ -404,6 +408,26 @@ fn restore(config: &AppConfig, snapshot: &str) -> anyhow::Result<()> {
         "Web sessions were signed out. API tokens and passwords are those of the snapshot: \
          revoke again any token revoked since then."
     );
+    Ok(())
+}
+
+fn encryption_command(config: &AppConfig, action: EncryptionCommand) -> anyhow::Result<()> {
+    use rustydrive::services::encryption_cli;
+    match action {
+        EncryptionCommand::Status => {
+            let report = encryption_cli::status(config)?;
+            print!("{report}");
+        }
+        EncryptionCommand::Migrate { mode } => {
+            let mode = encryption_cli::MigrateMode::parse(&mode)?;
+            let report = encryption_cli::migrate(config, mode)?;
+            print!("{report}");
+        }
+        EncryptionCommand::RotateKey { old_key, new_key } => {
+            let report = encryption_cli::rotate_key(config, old_key.as_deref(), &new_key)?;
+            print!("{report}");
+        }
+    }
     Ok(())
 }
 
