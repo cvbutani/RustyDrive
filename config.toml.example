@@ -83,3 +83,18 @@ setup_timeout_minutes = 5
 # while the server is stopped.
 # backup_interval_hours = 24         # 0 = only on demand
 # backup_keep = 7                    # 0 = keep all
+
+# Server-side encryption at rest (RFENC1 envelope + chunked XChaCha20-Poly1305).
+# Off by default; existing plaintext files remain readable in hybrid mode and
+# newly written files are encrypted when enabled.
+# encryption_enabled = false
+# Master key: 64 hex chars or 44 base64 chars (32 random bytes). Keep it outside
+# <data_dir> and out of database backups. Supply exactly one of:
+# encryption_key = "0000000000000000000000000000000000000000000000000000000000000000"
+# encryption_key_file = "/run/secrets/rustydrive.key"   # recommended; 0600 on Unix
+# Offline maintenance (stop the server first):
+#   rustydrive encryption status
+#   rustydrive encryption migrate --mode encrypt   # or: --mode decrypt
+#   rustydrive encryption rotate-key --old-key <key> --new-key <key>
+# After rotate-key, a database snapshot taken before the rotation holds the old
+# encryption_kek_check token and will fail startup until restored/rotated.
