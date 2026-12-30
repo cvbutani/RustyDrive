@@ -1,0 +1,79 @@
+# PR-Agent repository configuration.
+# Reference: https://docs.pr-agent.ai/usage-guide/configuration_options
+#
+# Default model is OpenCode Go. Automatic runs and bare /review use it.
+# Override per command in a PR comment, for example:
+#   /review --config.model=openrouter/nvidia/nemotron-3.5-super-vl:free
+# Both OPENCODE_API_KEY and OPENROUTER__KEY are passed by the workflow, so
+# either provider works without a config change. See .github/PR_AGENT_SETUP.md.
+
+[config]
+model = "opencode_go/deepseek-v4.1-flash"
+fallback_models = []
+# Set when the provider does not publish a context window for the model id
+# (e.g. OpenRouter ":free" variants). Positive value wins over discovery.
+# Can be overridden per command: /review --config.custom_model_max_tokens=131072
+custom_model_max_tokens = -1
+max_model_tokens = 256000
+# Oversized diffs are clipped instead of skipped; the review coverage footer
+# reports clipped files.
+large_patch_policy = "clip"
+# Skip automatic /review and /describe when the PR diff is unchanged since the
+# last successful run (re-push of the same diff does not spend tokens).
+skip_unchanged_diff = true
+# Observability and cost: append model, tokens, wall time, AI call count, and
+# estimated LiteLLM cost to every generated comment.
+output_run_details = true
+output_run_cost = true
+# AGENTS.md is sent to the model as repository context. It is read from the
+# default branch (master), so only merged guidance applies.
+repo_context_files = ["AGENTS.md"]
+extract_issue_from_branch = true
+# Optional cross-repo context. Approve sibling repos in the host config
+# (workflow env CONFIG.REPO_CONTEXT_SIBLING_REPOS), then add structured entries:
+#   repo_context_files = [
+#     "AGENTS.md",
+#     {repo_id = "cvbutani/other-repo", file_path = "AGENTS.md"},
+#   ]
+# repo_context_max_sibling_files = 5
+
+[litellm]
+# OpenCode Go rejects requests without an x-opencode-session header
+# (MissingSessionID). Sends a stable per-PR session id to the provider.
+add_session_id_to_requests = true
+
+[ignore]
+# Generated and noise files excluded from analysis. Lockfiles, Cargo.toml, and
+# workflow files stay in scope: pr_reviewer.sensitive_paths flags them.
+glob = [
+  "frontend/dist/**",
+  "**/*.min.js",
+  "**/*.min.css",
+  "**/*.map",
+  "**/*.snap",
+  "**/__snapshots__/**",
+]
+
+[pr_reviewer]
+# Structured assessment fields required in every /review.
+require_failure_modes = true
+require_priority_files = true
+require_risk_assessment = true
+# Linked issue/ticket analysis. The PR template requires a linked issue.
+require_ticket_analysis_review = true
+# Drop low-confidence findings (0-10 scale).
+min_finding_confidence = 6
+num_max_findings = 6
+# Chunk large diffs instead of dropping files. 4 chunk calls ~ 3x a normal run
+# when triggered, so chunking only fires when the token budget forces it.
+enable_large_pr_chunking = true
+max_number_of_calls = 4
+extra_instructions = """
+Every PR links an issue in the description (Closes #N / Fixes #N). Reference the linked issue when judging scope, and say explicitly when the diff does not address what the linked issue asks for.
+Report concrete failure modes, security issues, data-loss risks, and persistence or encryption regressions before style nits.
+Do not report findings against generated or noise files listed in [ignore].
+"""
+
+[pr_code_suggestions]
+# Findings with a fix become committable GitHub suggestions inline on the PR.
+committable_code_suggestions = true

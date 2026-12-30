@@ -1,0 +1,47 @@
+name: PR Agent
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, review_requested]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  pr_agent_job:
+    # pull_request_target runs in base-repo context so fork PRs get secrets.
+    # PR-Agent reads the diff via the GitHub API; no checkout of PR code.
+    if: ${{ github.event.sender.type != 'Bot' && (github.event_name == 'pull_request_target' || github.event.issue.pull_request) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: PR Agent action step
+        uses: the-pr-agent/pr-agent@main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Provider credentials. Configure both so either model works; the
+          # unused key is ignored.
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENROUTER__KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # Default model comes from .pr_agent.toml (opencode_go). Switch per
+          # command in a PR comment, e.g.:
+          #   /review --config.model=openrouter/nvidia/nemotron-3.5-super-vl:free
+          # Required by OpenCode Go (x-opencode-session header).
+          LITELLM.ADD_SESSION_ID_TO_REQUESTS: "true"
+          # Observability: process-wide LiteLLM callbacks. Set to enable
+          # forwarding to LangSmith/OTel/etc. See .github/PR_AGENT_SETUP.md.
+          # LITELLM.ENABLE_CALLBACKS: "true"
+          # LITELLM.SUCCESS_CALLBACK: '["otel"]'
+          # LITELLM.FAILURE_CALLBACK: '["otel"]'
+          # LITELLM.TURN_OFF_MESSAGE_LOGGING: "true"
+          # Optional cross-repo context: approve sibling repos (host-only).
+          # CONFIG.REPO_CONTEXT_SIBLING_REPOS: '["cvbutani/other-repo"]'
+          github_action_config.auto_review: "true"
+          github_action_config.auto_describe: "true"
+          # /improve folded into /review after v0.50.0; uncomment only if needed.
+          # github_action_config.auto_improve: "true"
+          github_action_config.pr_actions: '["opened", "reopened", "synchronize", "ready_for_review", "review_requested"]'
