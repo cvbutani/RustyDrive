@@ -423,6 +423,7 @@ pub(crate) async fn save_file(
         &resolved,
         &rel_path,
         Some(&new_hash),
+        &state.crypto,
     )
     .await
     {

@@ -8,6 +8,7 @@ use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::services::access::Scope;
+use crate::services::crypto::MasterKey;
 use crate::services::file_ops::FileEntry;
 
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -275,7 +276,11 @@ fn index_entry(rel_path: String, abs_path: &Path, metadata: &std::fs::Metadata) 
         rel_path,
         name,
         is_dir,
-        size: if is_dir { 0 } else { metadata.len() },
+        size: if is_dir {
+            0
+        } else {
+            crate::services::crypto::plaintext_len(abs_path, metadata).unwrap_or(metadata.len())
+        },
         modified: modified.to_rfc3339(),
         mime_type,
         extension,
@@ -312,7 +317,7 @@ pub enum SearchScope {
     Both,
 }
 
-#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SearchQuery {
     pub q: String,
@@ -367,6 +372,8 @@ pub trait SearchIndex: Send + Sync {
 pub struct SearchIndexer {
     db: Pool,
     canonical_root: Arc<PathBuf>,
+    /// Present when `RFENC1` files can be decrypted for content indexing.
+    crypto_key: Option<MasterKey>,
 }
 
 struct IndexEntry {
@@ -386,13 +393,18 @@ struct IndexEntry {
 /// file is not eligible: extension not text-like, larger than
 /// [`MAX_CONTENT_INDEX_BYTES`], binary (NUL byte in the first chunk), or
 /// unreadable. Never fails — ineligible files just skip content indexing.
-fn read_indexable_content(abs_path: &Path, size: u64, extension: Option<&str>) -> Option<String> {
+fn read_indexable_content(
+    abs_path: &Path,
+    size: u64,
+    extension: Option<&str>,
+    crypto_key: Option<&MasterKey>,
+) -> Option<String> {
     let ext = extension?;
 
     // PDFs and Office documents are binary containers; go through the
     // extraction pipeline instead of the text sniff below.
     if crate::services::extract::is_extractable(ext) {
-        return crate::services::extract::extract_text(abs_path, ext);
+        return crate::services::extract::extract_text_with_key(abs_path, ext, crypto_key);
     }
 
     if !CONTENT_INDEX_EXTENSIONS.contains(&ext) {
@@ -406,8 +418,9 @@ fn read_indexable_content(abs_path: &Path, size: u64, extension: Option<&str>) -
         return None;
     }
 
-    let bytes = match std::fs::read(abs_path) {
-        Ok(b) => b,
+    use std::io::Read as _;
+    let reader = match crate::services::crypto::open_decrypted_reader(crypto_key, abs_path) {
+        Ok(reader) => reader,
         Err(e) => {
             tracing::debug!(
                 "Content index: skipping unreadable file {}: {e}",
@@ -416,6 +429,20 @@ fn read_indexable_content(abs_path: &Path, size: u64, extension: Option<&str>) -
             return None;
         }
     };
+    let mut bytes = Vec::new();
+    if let Err(e) = reader
+        .take(MAX_CONTENT_INDEX_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        tracing::debug!(
+            "Content index: skipping unreadable file {}: {e}",
+            abs_path.display()
+        );
+        return None;
+    }
+    if bytes.len() as u64 > MAX_CONTENT_INDEX_BYTES {
+        return None;
+    }
 
     // Binary sniff: a NUL byte in the first chunk means this is not text.
     let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
@@ -429,7 +456,17 @@ fn read_indexable_content(abs_path: &Path, size: u64, extension: Option<&str>) -
 
 impl SearchIndexer {
     pub fn new(db: Pool, canonical_root: Arc<PathBuf>) -> Self {
-        Self { db, canonical_root }
+        Self {
+            db,
+            canonical_root,
+            crypto_key: None,
+        }
+    }
+
+    /// Supplies the master key used to read encrypted files for indexing.
+    pub fn with_master_key(mut self, key: Option<MasterKey>) -> Self {
+        self.crypto_key = key;
+        self
     }
 
     /// Bring the index in line with what is on disk at `rel_path`.
@@ -527,8 +564,10 @@ impl SearchIndexer {
         let root = self.canonical_root.clone();
         let prefix = scope.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<IndexEntry>>(1);
-        let walker =
-            tokio::task::spawn_blocking(move || walk_tree(&root, prefix.as_deref(), &known, &tx));
+        let crypto_key = self.crypto_key.clone();
+        let walker = tokio::task::spawn_blocking(move || {
+            walk_tree(&root, prefix.as_deref(), &known, &tx, crypto_key.as_ref())
+        });
 
         let mut changed = 0usize;
         while let Some(batch) = rx.recv().await {
@@ -644,6 +683,7 @@ impl SearchIndex for SearchIndexer {
             return Ok(());
         }
 
+        let crypto_key = self.crypto_key.clone();
         let entry = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<IndexEntry>> {
             // symlink_metadata never follows links — symlinks are not indexed
             // (matching walk_tree), so out-of-root targets stay out of the index.
@@ -656,8 +696,12 @@ impl SearchIndex for SearchIndexer {
 
             let mut entry = index_entry(rel_path, &abs_path, &metadata);
             if !entry.is_dir {
-                entry.content =
-                    read_indexable_content(&abs_path, entry.size, entry.extension.as_deref());
+                entry.content = read_indexable_content(
+                    &abs_path,
+                    entry.size,
+                    entry.extension.as_deref(),
+                    crypto_key.as_ref(),
+                );
             }
             Ok(Some(entry))
         })
@@ -1053,11 +1097,13 @@ fn walk_tree(
     scope: Option<&str>,
     known: &HashMap<String, (i64, String)>,
     sink: &tokio::sync::mpsc::Sender<Vec<IndexEntry>>,
+    crypto_key: Option<&MasterKey>,
 ) -> anyhow::Result<(HashSet<String>, Vec<String>)> {
     let mut walk = Walk {
         root,
         known,
         sink,
+        crypto_key,
         seen: HashSet::new(),
         unread: Vec::new(),
         batch: Vec::new(),
@@ -1080,6 +1126,7 @@ struct Walk<'a> {
     root: &'a Path,
     known: &'a HashMap<String, (i64, String)>,
     sink: &'a tokio::sync::mpsc::Sender<Vec<IndexEntry>>,
+    crypto_key: Option<&'a MasterKey>,
     seen: HashSet<String>,
     unread: Vec<String>,
     batch: Vec<IndexEntry>,
@@ -1123,7 +1170,12 @@ impl Walk<'_> {
             return Ok(());
         }
         if !entry.is_dir {
-            entry.content = read_indexable_content(path, entry.size, entry.extension.as_deref());
+            entry.content = read_indexable_content(
+                path,
+                entry.size,
+                entry.extension.as_deref(),
+                self.crypto_key,
+            );
         }
         self.batch_bytes += entry.content.as_ref().map_or(0, String::len);
         self.batch.push(entry);

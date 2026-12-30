@@ -147,7 +147,8 @@ impl TestApp {
 
         let config = Arc::new(config);
 
-        let search_indexer = SearchIndexer::new(pool.clone(), canonical_root.clone());
+        let search_indexer = SearchIndexer::new(pool.clone(), canonical_root.clone())
+            .with_master_key(crypto.master_key().cloned());
         let search_indexer_for_test = search_indexer.clone();
 
         let (fs_events, _) =

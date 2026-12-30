@@ -27,19 +27,66 @@ pub fn is_extractable(extension: &str) -> bool {
 /// Extracts plain text from a supported document, or `None` when the file is
 /// unsupported, too large, unreadable, or yields no text. Never fails.
 pub fn extract_text(path: &Path, extension: &str) -> Option<String> {
+    extract_text_with_key(path, extension, None)
+}
+
+/// Like [`extract_text`], decrypting `RFENC1` sources with `crypto_key`.
+pub fn extract_text_with_key(
+    path: &Path,
+    extension: &str,
+    crypto_key: Option<&crate::services::crypto::MasterKey>,
+) -> Option<String> {
     let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+    if !metadata.is_file() {
+        return None;
+    }
+    let plaintext_size =
+        crate::services::crypto::plaintext_len(path, &metadata).unwrap_or(metadata.len());
+    if plaintext_size > MAX_SOURCE_BYTES {
         tracing::debug!(
             "Extraction: skipping {} ({} bytes)",
             path.display(),
-            metadata.len()
+            plaintext_size
         );
         return None;
     }
 
+    // Binary extractors (PDF worker, zip readers) need a plaintext file on
+    // disk; materialize encrypted sources in a private temp file that is
+    // removed by the guard.
+    let decrypted = if crate::services::crypto::is_encrypted_file(path).ok()? {
+        let key = crypto_key?;
+        let reader = crate::services::crypto::open_decrypted_reader(Some(key), path).ok()?;
+        let temp_path = std::env::temp_dir().join(format!(
+            ".rustydrive_extract_{}",
+            uuid::Uuid::new_v4().as_hyphenated()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp_path).ok()?;
+        let copy = std::io::copy(
+            &mut std::io::Read::take(reader, MAX_SOURCE_BYTES + 1),
+            &mut file,
+        )
+        .and_then(|_| file.sync_all());
+        if copy.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+            return None;
+        }
+        Some(TempFile { path: temp_path })
+    } else {
+        None
+    };
+    let source = decrypted.as_ref().map_or(path, |t| t.path.as_path());
+
     let text = match extension {
-        "pdf" => extract_pdf(path),
-        "docx" | "pptx" | "xlsx" => extract_ooxml(path, extension),
+        "pdf" => extract_pdf(source),
+        "docx" | "pptx" | "xlsx" => extract_ooxml(source, extension),
         _ => None,
     }?;
 
@@ -49,6 +96,16 @@ pub fn extract_text(path: &Path, extension: &str) -> Option<String> {
     }
 
     Some(text.chars().take(MAX_EXTRACTED_CHARS).collect())
+}
+
+struct TempFile {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 pub fn maybe_run_pdf_worker() -> Option<i32> {
@@ -374,5 +431,36 @@ mod tests {
 
         let text = extract_text(&path, "pdf").expect("pdf should yield text");
         assert!(text.contains("Hello PDF world"), "got: {text}");
+    }
+
+    #[test]
+    fn decrypts_encrypted_pdf_and_docx_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::services::crypto::MasterKey::from_bytes([9u8; 32]);
+
+        let pdf_plain = build_pdf("Encrypted PDF text");
+        let pdf_path = dir.path().join("enc.pdf");
+        crate::services::crypto::write_encrypted_file(&pdf_path, &key, &pdf_plain).unwrap();
+        let raw = std::fs::read(&pdf_path).unwrap();
+        assert_eq!(&raw[..8], b"RFENC1\0\0");
+        let text = extract_text_with_key(&pdf_path, "pdf", Some(&key))
+            .expect("encrypted pdf should yield text");
+        assert!(text.contains("Encrypted PDF text"), "got: {text}");
+        assert!(extract_text(&pdf_path, "pdf").is_none());
+
+        let plain_docx = dir.path().join("plain.docx");
+        write_zip(
+            &plain_docx,
+            &[(
+                "word/document.xml",
+                "<w:document><w:body><w:p><w:r><w:t>Encrypted docx text</w:t></w:r></w:p></w:body></w:document>",
+            )],
+        );
+        let docx_plain = std::fs::read(&plain_docx).unwrap();
+        let docx_path = dir.path().join("enc.docx");
+        crate::services::crypto::write_encrypted_file(&docx_path, &key, &docx_plain).unwrap();
+        let text = extract_text_with_key(&docx_path, "docx", Some(&key))
+            .expect("encrypted docx should yield text");
+        assert!(text.contains("Encrypted docx text"), "got: {text}");
     }
 }

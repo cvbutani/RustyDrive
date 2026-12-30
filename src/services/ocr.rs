@@ -44,6 +44,7 @@ pub struct OcrWorker {
     timeout: Duration,
     tesseract: OsString,
     pdftoppm: OsString,
+    crypto_key: Option<crate::services::crypto::MasterKey>,
 }
 
 struct Candidate {
@@ -150,7 +151,14 @@ impl OcrWorker {
             timeout: Duration::from_secs(config.ocr_timeout_secs.max(1)),
             tesseract: "tesseract".into(),
             pdftoppm: "pdftoppm".into(),
+            crypto_key: None,
         })
+    }
+
+    /// Sets the master key used to decrypt `RFENC1` sources into the work dir.
+    pub fn with_master_key(mut self, key: Option<crate::services::crypto::MasterKey>) -> Self {
+        self.crypto_key = key;
+        self
     }
 
     /// Replaces the external programs, for tests.
@@ -293,15 +301,30 @@ impl OcrWorker {
         self.read_in(&job, &source, &candidate.extension).await
     }
 
-    /// Works on a private copy, so the bytes checked are the bytes read.
+    /// Works on a private decrypted copy, so the bytes checked are the bytes
+    /// read and only the 0700 job directory ever holds plaintext.
     async fn read_in(&self, job: &Path, source: &Path, extension: &str) -> std::io::Result<String> {
         let input = job.join(format!("input.{extension}"));
-        let file = tokio::fs::File::open(source).await?;
-        let mut limited = file.take(self.max_file_bytes);
-        let mut copy = tokio::fs::File::create(&input).await?;
-        tokio::io::copy(&mut limited, &mut copy).await?;
-        tokio::io::AsyncWriteExt::flush(&mut copy).await?;
-        drop(copy);
+        let key = self.crypto_key.clone();
+        let max_bytes = self.max_file_bytes;
+        let source = source.to_path_buf();
+        let input_for_copy = input.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let reader = crate::services::crypto::open_decrypted_reader(key.as_ref(), &source)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut copy = opts.open(&input_for_copy)?;
+            std::io::copy(&mut std::io::Read::take(reader, max_bytes), &mut copy)?;
+            copy.sync_all()
+        })
+        .await
+        .map_err(std::io::Error::other)??;
 
         let mut head = Vec::new();
         tokio::fs::File::open(&input)

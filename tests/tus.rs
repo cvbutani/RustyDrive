@@ -424,7 +424,8 @@ async fn spawn_with_max_file_bytes(max_file_bytes: u64) -> TestApp {
     let search_indexer = rustydrive::services::search_index::SearchIndexer::new(
         pool.clone(),
         canonical_root.clone(),
-    );
+    )
+    .with_master_key(crypto.master_key().cloned());
 
     let state = AppState {
         db: pool.clone(),

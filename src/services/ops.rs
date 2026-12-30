@@ -204,6 +204,7 @@ pub(crate) async fn replace_file(
             &held,
             &target,
             None,
+            &state.crypto,
         )
         .await
         {
@@ -533,6 +534,7 @@ async fn snapshot(state: &AppState, target: &Path) -> Result<(), AppError> {
         target,
         &rel_of(state, target),
         None,
+        &state.crypto,
     )
     .await
 }

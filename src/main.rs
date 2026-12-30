@@ -221,7 +221,8 @@ async fn run() -> anyhow::Result<()> {
     let search_indexer = rustydrive::services::search_index::SearchIndexer::new(
         pool.clone(),
         canonical_root.clone(),
-    );
+    )
+    .with_master_key(crypto.master_key().cloned());
 
     let (fs_events, _) =
         tokio::sync::broadcast::channel(rustydrive::services::watcher::FS_EVENTS_CAPACITY);
@@ -304,7 +305,9 @@ async fn run() -> anyhow::Result<()> {
         &state.config,
         state.db.clone(),
         state.canonical_root.clone(),
-    ) {
+    )
+    .map(|worker| worker.with_master_key(state.crypto.master_key().cloned()))
+    {
         tokio::spawn(worker.run(shutdown_token.clone()));
     }
 

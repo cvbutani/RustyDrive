@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use deadpool_sqlite::Pool;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::version_repo;
 use crate::error::AppError;
+use crate::services::crypto::{self, EncryptedFileWriter, StorageCrypto};
 
 const CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const COPY_BUF_BYTES: usize = 64 * 1024;
@@ -33,6 +33,7 @@ pub async fn snapshot(
     resolved: &Path,
     rel_path: &str,
     new_content_hash: Option<&str>,
+    crypto: &StorageCrypto,
 ) -> Result<(), AppError> {
     match tokio::fs::symlink_metadata(resolved).await {
         Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => metadata,
@@ -49,10 +50,10 @@ pub async fn snapshot(
         let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
     }
 
-    // Stream into a temp file while hashing, so large files never sit in
-    // memory.
+    // Stream into a temp file while hashing the plaintext, so content
+    // addressing stays stable and large files never sit in memory.
     let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
-    let (hash, size) = match copy_and_hash(resolved, &tmp).await {
+    let (hash, size) = match copy_and_hash(resolved, &tmp, crypto).await {
         Ok(result) => result,
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -152,6 +153,7 @@ pub async fn restore(
     canonical_root: &Path,
     id: i64,
     blocked_extensions: &std::collections::HashSet<String>,
+    crypto: &StorageCrypto,
 ) -> Result<String, AppError> {
     let entry = version_repo::find(pool, id)
         .await?
@@ -178,17 +180,58 @@ pub async fn restore(
     }
 
     // Keep the content being replaced.
-    snapshot(pool, data_dir, &target, &canonical_rel, None).await?;
+    snapshot(pool, data_dir, &target, &canonical_rel, None, crypto).await?;
 
     let tmp = target.with_file_name(format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4()));
     {
-        let mut src = tokio::fs::File::open(&source).await.map_err(AppError::Io)?;
-        let mut dst = crate::services::file_ops::create_replacement(&tmp, &target).await?;
-        tokio::io::copy(&mut src, &mut dst)
-            .await
-            .map_err(AppError::Io)?;
-        dst.flush().await.map_err(AppError::Io)?;
-        dst.sync_all().await.map_err(AppError::Io)?;
+        let replacement = crate::services::file_ops::create_replacement(&tmp, &target).await?;
+        drop(replacement.into_std().await);
+        let src = source.clone();
+        let dst = tmp.clone();
+        let read_key = crypto.master_key().cloned();
+        let write_key = if crypto.enabled() {
+            Some(
+                crypto
+                    .master_key()
+                    .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let mut reader = crypto::open_decrypted_reader(read_key.as_ref(), &src)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            if let Some(key) = write_key {
+                let mut writer = EncryptedFileWriter::create(&dst, &key)?;
+                loop {
+                    let n = std::io::Read::read(&mut reader, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                }
+                writer.finish()?;
+            } else {
+                use std::io::Write as _;
+                let mut out = std::fs::OpenOptions::new().write(true).open(&dst)?;
+                loop {
+                    let n = std::io::Read::read(&mut reader, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                }
+                out.flush()?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dst)?
+                .sync_all()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("version restore task failed: {e}")))??;
     }
     tokio::fs::rename(&tmp, &target)
         .await
@@ -255,34 +298,83 @@ pub fn spawn_cleanup_task(
     });
 }
 
-/// Copies `source` to `destination` while hashing. Returns (hex hash, bytes).
-async fn copy_and_hash(source: &Path, destination: &Path) -> Result<(String, u64), AppError> {
-    use tokio::io::AsyncWriteExt;
-    let mut src = tokio::fs::File::open(source).await.map_err(AppError::Io)?;
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut dst = opts.open(destination).await.map_err(AppError::Io)?;
+/// Decrypts `source` to `destination` while hashing the plaintext. The stored
+/// blob is `RFENC1` when encryption is enabled, plaintext otherwise.
+async fn copy_and_hash(
+    source: &Path,
+    destination: &Path,
+    crypto: &StorageCrypto,
+) -> Result<(String, u64), AppError> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    let read_key = crypto.master_key().cloned();
+    let write_key = if crypto.enabled() {
+        Some(
+            crypto
+                .master_key()
+                .ok_or_else(|| AppError::Internal("encryption key not configured".into()))?
+                .clone(),
+        )
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || -> Result<(String, u64), AppError> {
+        let mut reader = crypto::open_decrypted_reader(read_key.as_ref(), &source)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        let mut total = 0u64;
 
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; COPY_BUF_BYTES];
-    let mut total = 0u64;
-
-    loop {
-        let read = src.read(&mut buf).await.map_err(AppError::Io)?;
-        if read == 0 {
-            break;
+        if let Some(key) = write_key {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            drop(opts.open(&destination)?);
+            let mut writer = EncryptedFileWriter::create(&destination, &key)?;
+            loop {
+                let read = std::io::Read::read(&mut reader, &mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read]);
+                writer.write_all(&buf[..read])?;
+                total += read as u64;
+            }
+            writer.finish()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&destination)?
+                .sync_all()?;
+        } else {
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut dst = opts.open(&destination)?;
+            loop {
+                let read = std::io::Read::read(&mut reader, &mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read]);
+                dst.write_all(&buf[..read])?;
+                total += read as u64;
+            }
+            dst.flush()?;
+            dst.sync_all()?;
         }
-        hasher.update(&buf[..read]);
-        dst.write_all(&buf[..read]).await.map_err(AppError::Io)?;
-        total += read as u64;
-    }
 
-    dst.flush().await.map_err(AppError::Io)?;
-    dst.sync_all().await.map_err(AppError::Io)?;
-
-    Ok((hasher.finalize().to_hex().to_string(), total))
+        Ok((hasher.finalize().to_hex().to_string(), total))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("version snapshot task failed: {e}")))?
 }
 
 #[cfg(test)]
