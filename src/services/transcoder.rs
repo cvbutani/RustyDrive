@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+use crate::services::crypto::{self, EncryptedFileWriter, MasterKey, StorageCrypto};
+
 const HASH_PREFIX_LEN: usize = 24;
 /// Part of every source key. Change it whenever the ffmpeg output changes, so
 /// segments cached on disk or by browsers are not mixed with new ones.
@@ -98,6 +100,7 @@ pub struct HlsTranscoder {
     semaphore: Arc<Semaphore>,
     segment_duration: u32,
     segment_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    crypto: Option<Arc<StorageCrypto>>,
 }
 
 impl HlsTranscoder {
@@ -107,7 +110,53 @@ impl HlsTranscoder {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             segment_duration,
             segment_locks: Arc::new(dashmap::DashMap::new()),
+            crypto: None,
         }
+    }
+
+    /// Supplies the encryption context used to decrypt sources and encrypt
+    /// cached segments.
+    pub fn with_crypto(mut self, crypto: Arc<StorageCrypto>) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    fn output_key(&self) -> Result<Option<MasterKey>, TranscodeError> {
+        match self.crypto.as_ref() {
+            Some(c) if c.enabled() => c
+                .master_key()
+                .cloned()
+                .map(Some)
+                .ok_or(TranscodeError::IoError),
+            _ => Ok(None),
+        }
+    }
+
+    /// Materializes an encrypted source as an ephemeral 0700 plaintext file.
+    /// Returns the guard (dropped with the file) and the path to read.
+    async fn plaintext_input(
+        &self,
+        source: &Path,
+    ) -> Result<(Option<crypto::TempDirGuard>, PathBuf), TranscodeError> {
+        if !crypto::is_encrypted_file(source).map_err(|_| TranscodeError::IoError)? {
+            return Ok((None, source.to_path_buf()));
+        }
+        let key = self
+            .crypto
+            .as_ref()
+            .and_then(|c| c.master_key().cloned())
+            .ok_or(TranscodeError::IoError)?;
+        let source = source.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<_, TranscodeError> {
+            let dir = crypto::TempDirGuard::new("rustydrive_hls_")
+                .map_err(|_| TranscodeError::IoError)?;
+            let input = crypto::decrypt_file_to_temp(Some(&key), &source, dir.path(), "input")
+                .map_err(|_| TranscodeError::IoError)?;
+            Ok((dir, input))
+        })
+        .await
+        .map_err(|_| TranscodeError::IoError)?
+        .map(|(dir, input)| (Some(dir), input))
     }
 
     /// Returns the segment directory path (for cleanup tasks).
@@ -121,6 +170,7 @@ impl HlsTranscoder {
             .acquire()
             .await
             .map_err(|_| TranscodeError::Unavailable)?;
+        let (input_guard, input_path) = self.plaintext_input(source).await?;
         let mut cmd = tokio::process::Command::new("ffprobe");
         cmd.args([
             "-v",
@@ -131,8 +181,9 @@ impl HlsTranscoder {
             "default=noprint_wrappers=1:nokey=1",
         ])
         .args(INPUT_RESTRICTIONS)
-        .arg(ffmpeg_path(source).as_os_str());
+        .arg(ffmpeg_path(&input_path).as_os_str());
         let output = run_with_timeout(cmd, PROBE_TIMEOUT_SECS).await?;
+        drop(input_guard);
 
         if !output.status.success() {
             tracing::error!("ffprobe failed: {}", stderr_excerpt(&output.stderr));
@@ -245,13 +296,32 @@ impl VideoTranscoder for HlsTranscoder {
                 .map_err(|_| TranscodeError::IoError)?;
 
             let start_time = segment_index as f64 * self.segment_duration as f64;
-            let tmp_path =
-                key_dir.join(format!(".{segment_index}.{}.tmp.ts", uuid::Uuid::new_v4()));
+            let (input_guard, input_path) = self.plaintext_input(source).await?;
+            let output_key = self.output_key()?;
+            // With encryption enabled, ffmpeg writes into a private 0700
+            // staging directory outside the cache; only ciphertext is moved
+            // into the cache directory.
+            let staging_dir = if output_key.is_some() {
+                Some(
+                    tokio::task::spawn_blocking(|| {
+                        crypto::TempDirGuard::new("rustydrive_hls_out_")
+                    })
+                    .await
+                    .map_err(|_| TranscodeError::IoError)?
+                    .map_err(|_| TranscodeError::IoError)?,
+                )
+            } else {
+                None
+            };
+            let work_path = staging_dir.as_ref().map_or_else(
+                || key_dir.join(format!(".{segment_index}.{}.tmp.ts", uuid::Uuid::new_v4())),
+                |dir| dir.path().join(format!("{segment_index}.ts")),
+            );
             let mut cmd = tokio::process::Command::new("ffmpeg");
             cmd.args(["-v", "error", "-y", "-ss", &format!("{start_time}")])
                 .args(INPUT_RESTRICTIONS)
                 .arg("-i")
-                .arg(ffmpeg_path(source).as_os_str())
+                .arg(ffmpeg_path(&input_path).as_os_str())
                 .args([
                     "-t",
                     &format!("{}", self.segment_duration),
@@ -275,11 +345,11 @@ impl VideoTranscoder for HlsTranscoder {
                     "-f",
                     "mpegts",
                 ])
-                .arg(&tmp_path);
+                .arg(&work_path);
             let output = match run_with_timeout(cmd, SEGMENT_TIMEOUT_SECS).await {
                 Ok(output) => output,
                 Err(e) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let _ = tokio::fs::remove_file(&work_path).await;
                     return Err(e);
                 }
             };
@@ -288,11 +358,53 @@ impl VideoTranscoder for HlsTranscoder {
                     "ffmpeg transcode failed: {}",
                     stderr_excerpt(&output.stderr)
                 );
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&work_path).await;
                 return Err(TranscodeError::TranscodeFailed);
             }
-            if tokio::fs::rename(&tmp_path, &segment_path).await.is_err() {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+            drop(input_guard);
+            if let Some(key) = output_key {
+                let tmp_final =
+                    key_dir.join(format!(".{segment_index}.{}.enc.tmp", uuid::Uuid::new_v4()));
+                let work = work_path.clone();
+                let tmp_for_task = tmp_final.clone();
+                let encrypt_result =
+                    tokio::task::spawn_blocking(move || -> Result<(), TranscodeError> {
+                        let mut src =
+                            std::fs::File::open(&work).map_err(|_| TranscodeError::IoError)?;
+                        let mut writer = EncryptedFileWriter::create(&tmp_for_task, &key)
+                            .map_err(|_| TranscodeError::IoError)?;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            let n = std::io::Read::read(&mut src, &mut buf)
+                                .map_err(|_| TranscodeError::IoError)?;
+                            if n == 0 {
+                                break;
+                            }
+                            writer
+                                .write_all(&buf[..n])
+                                .map_err(|_| TranscodeError::IoError)?;
+                        }
+                        writer.finish().map_err(|_| TranscodeError::IoError)?;
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&tmp_for_task)
+                            .and_then(|f| f.sync_all())
+                            .map_err(|_| TranscodeError::IoError)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|_| TranscodeError::IoError)?;
+                drop(staging_dir);
+                if let Err(e) = encrypt_result {
+                    let _ = tokio::fs::remove_file(&tmp_final).await;
+                    return Err(e);
+                }
+                if tokio::fs::rename(&tmp_final, &segment_path).await.is_err() {
+                    let _ = tokio::fs::remove_file(&tmp_final).await;
+                    return Err(TranscodeError::IoError);
+                }
+            } else if tokio::fs::rename(&work_path, &segment_path).await.is_err() {
+                let _ = tokio::fs::remove_file(&work_path).await;
                 return Err(TranscodeError::IoError);
             }
             Ok(segment_path.clone())

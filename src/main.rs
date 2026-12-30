@@ -195,7 +195,8 @@ async fn run() -> anyhow::Result<()> {
         THUMB_WORKER_CONCURRENCY,
         thumb_cache_dir,
         THUMB_MAX_DIMENSION,
-    );
+    )
+    .with_crypto(crypto.clone());
 
     let hls_dir = hls_cache_dir(&config);
     create_restricted_dir(&hls_dir).await?;
@@ -203,7 +204,8 @@ async fn run() -> anyhow::Result<()> {
         hls_dir,
         TRANSCODER_CONCURRENCY,
         TRANSCODER_SEGMENT_SECS,
-    );
+    )
+    .with_crypto(crypto.clone());
     let hls_sources: moka::future::Cache<String, rustydrive::state::HlsSource> =
         moka::future::Cache::builder()
             .max_capacity(HLS_SOURCES_CAPACITY)
